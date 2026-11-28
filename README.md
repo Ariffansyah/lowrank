@@ -106,8 +106,9 @@ A screenshot fixture is `fixtures/draft/<name>.png` plus `<name>.json` with the 
 
 ## Calibrating the draft reader
 
-The top-bar slot geometry in `src-tauri/data/draft_layout.json` is an estimate and has not been checked
-against a real draft screen. Take a screenshot during hero selection, then:
+The top-bar slot geometry in `src-tauri/data/draft_layout.json` was measured on a real 1920x1080
+strategy-time screen (`fixtures/draft/strategy_1080p.png`), and hero selection is assumed to use the same
+top bar. If heroes are misread, take a screenshot during hero selection, then:
 
 ```sh
 cargo run --bin lowrank-sim -- crops screenshot.png --out crops
