@@ -1,0 +1,43 @@
+[package]
+name = "lowrank"
+version = "0.1.0"
+edition = "2021"
+default-run = "lowrank"
+
+[lib]
+name = "lowrank_lib"
+
+[[bin]]
+name = "lowrank"
+path = "src/main.rs"
+
+[[bin]]
+name = "lowrank-sim"
+path = "src/bin/lowrank-sim.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+axum = "0.8.9"
+dirs = "7.0.0"
+getrandom = "0.4.3"
+image = { version = "0.25.10", default-features = false, features = ["png", "pnm"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+tauri = { version = "2", features = [] }
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-single-instance = "2"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "time", "process", "sync"] }
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.18"
+gtk-layer-shell = { version = "0.8", features = ["v0_6"] }
+xcap = "0.9"
+
+[target."cfg(windows)".dependencies]
+winreg = "0.56.0"
+xcap = { version = "0.9", features = ["wgc"] }

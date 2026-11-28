@@ -1,0 +1,45 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+  --color-page: #0c0e11;
+  --color-surface: rgb(15 17 21 / var(--hud-alpha, 0.88));
+  --color-raised: rgba(30, 33, 40, 0.92);
+  --color-line: rgba(72, 78, 91, 0.55);
+  --color-ink: #e4e4e7;
+  --color-dim: #a1a5ae;
+  --color-faint: #6c717c;
+  --color-amber: #e5a93b;
+  --color-radiant: #7cc482;
+  --color-dire: #e3684f;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+}
+
+body {
+  color-scheme: dark;
+  font-family: var(--font-sans);
+  color: var(--color-ink);
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+
+body.overlay {
+  background: transparent;
+  overflow: hidden;
+}
+
+body.companion {
+  background: var(--color-page);
+  user-select: text;
+}
+
+:focus-visible {
+  outline: 2px solid var(--color-amber);
+  outline-offset: 2px;
+}
