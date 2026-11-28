@@ -177,7 +177,7 @@ pub fn counter_items(meta: &Meta, counters: &Counters, enemies: &[i64]) -> Vec<C
     out
 }
 
-fn item_dname(meta: &Meta, name: &str) -> String {
+pub fn item_dname(meta: &Meta, name: &str) -> String {
     meta.items.get(name).map_or_else(|| name.trim_start_matches("item_").replace('_', " "), |i| i.dname.clone())
 }
 
@@ -193,20 +193,25 @@ pub struct ItemPick {
 pub const SHARD: &str = "item_aghanims_shard";
 
 pub fn item_plan(meta: &Meta, p: &Profile, hero: i64, gs: &GameState) -> (String, Vec<ItemPick>) {
-    let Some(stage) = p.stages.iter().find(|s| gs.clock < s.until).or(p.stages.last()) else {
+    // GSI holds the clock at 0 through strategy time, which is still the starting-items stage.
+    let starting = gs.clock <= 0;
+    let stage = if starting { p.stages.first() } else { p.stages.iter().find(|s| gs.clock < s.until) };
+    let Some(stage) = stage.or(p.stages.last()) else {
         return (String::new(), vec![]);
+    };
+    // Turbo's filler rules are for later purchases; the 600 starting gold still goes on tangos and branches.
+    let filler = |n: &String, i: &Item| {
+        !starting && (p.skip_items.contains(n) || (!p.boost_items.contains(n) && !i.assembled && i.cost < p.core_min_cost))
     };
     let shard = SHARD.to_string();
     let has_boots = gs.items.iter().any(|i| p.boost_items.contains(i));
     let mut names: Vec<&String> = vec![];
     for key in &stage.keys {
         for n in meta.builds.get(&(hero, key.clone())).into_iter().flatten() {
-            let boost = p.boost_items.contains(n);
             let skip = names.contains(&n)
                 || gs.items.contains(n)
-                || p.skip_items.contains(n)
-                || (has_boots && boost)
-                || meta.items.get(n).is_none_or(|i| i.cost == 0 || (!boost && !i.assembled && i.cost < p.core_min_cost));
+                || (has_boots && p.boost_items.contains(n))
+                || meta.items.get(n).is_none_or(|i| i.cost == 0 || filler(n, i));
             if !skip {
                 names.push(n);
             }
@@ -274,7 +279,8 @@ const TEAM_CORE_MIN_COST: i64 = 2000;
 /// the popular picks for their hero at the current stage, not a read of what they own.
 pub fn team_items(meta: &Meta, p: &Profile, allies: &[i64], clock: i64) -> Vec<TeamItems> {
     // has_shard keeps the Turbo shard push, a personal timing call, out of teammates' lists.
-    let gs = GameState { clock: clock.max(0), has_shard: true, ..Default::default() };
+    // Starting items are cheap filler, so teammates' lists begin at the first laning stage.
+    let gs = GameState { clock: clock.max(1), has_shard: true, ..Default::default() };
     let p = Profile { core_min_cost: p.core_min_cost.max(TEAM_CORE_MIN_COST), ..p.clone() };
     allies
         .iter()
@@ -373,6 +379,21 @@ mod tests {
         let (_, normal) = item_plan(&m, &p.normal, 1, &GameState { clock: 300, ..Default::default() });
         assert!(normal.iter().any(|p| p.name == "item_bracer"));
         assert!(normal.iter().any(|p| p.name == "item_broadsword"));
+    }
+
+    #[test]
+    fn strategy_time_shows_starting_items() {
+        let mut m = meta();
+        m.items.insert("item_tango".into(), Item { dname: "Tango".into(), cost: 90, assembled: false });
+        m.builds.insert((1, "start_game_items".into()), vec!["item_tango".into(), "item_blink".into()]);
+        let p: Profiles = serde_json::from_str(include_str!("../data/modes.json")).unwrap();
+        let gs = GameState { clock: 0, gold: 600, ..Default::default() };
+        for profile in [&p.normal, &p.turbo] {
+            let (stage, picks) = item_plan(&m, profile, 1, &gs);
+            let got: Vec<(&str, Option<i64>)> = picks.iter().map(|i| (i.name.as_str(), i.eta)).collect();
+            assert_eq!((stage.as_str(), got), ("Starting", vec![("item_tango", Some(0)), ("item_blink", None)]));
+        }
+        assert_eq!(item_plan(&m, &p.normal, 1, &GameState { clock: 300, ..gs }).0, "Early Laning");
     }
 
     #[test]

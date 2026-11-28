@@ -34,20 +34,22 @@ install_deps() {
     local tool
     tool="$(desktop_tool)"
     if command -v pacman >/dev/null; then
-        local pkgs=(base-devel clang pkgconf webkit2gtk-4.1 gtk3 libsoup3 gtk-layer-shell libpipewire libxcb mesa wayland dbus nodejs pnpm)
+        local pkgs=(base-devel clang pkgconf webkit2gtk-4.1 gtk3 libsoup3 gtk-layer-shell libpipewire libxcb mesa wayland dbus
+            libayatana-appindicator nodejs pnpm)
         command -v cargo >/dev/null || pkgs+=(rustup)
         [[ -n "$tool" ]] && pkgs+=("$tool")
         sudo pacman -S --needed "${pkgs[@]}"
     elif command -v apt-get >/dev/null; then
         local pkgs=(build-essential clang pkg-config curl file libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev
             librsvg2-dev libgtk-layer-shell-dev libpipewire-0.3-dev libspa-0.2-dev libgbm-dev libwayland-dev
-            libxcb1-dev libxcb-randr0-dev libdbus-1-dev nodejs npm)
+            libxcb1-dev libxcb-randr0-dev libdbus-1-dev libayatana-appindicator3-dev nodejs npm)
         [[ "$tool" == spectacle ]] && pkgs+=(kde-spectacle)
         [[ "$tool" == grim ]] && pkgs+=(grim)
         sudo apt-get update && sudo apt-get install -y "${pkgs[@]}"
     elif command -v dnf >/dev/null; then
         local pkgs=(gcc gcc-c++ make clang pkgconf-pkg-config curl file webkit2gtk4.1-devel gtk3-devel libsoup3-devel
-            gtk-layer-shell-devel pipewire-devel mesa-libgbm-devel wayland-devel libxcb-devel dbus-devel nodejs npm)
+            gtk-layer-shell-devel pipewire-devel mesa-libgbm-devel wayland-devel libxcb-devel dbus-devel
+            libayatana-appindicator-gtk3 nodejs npm)
         [[ -n "$tool" ]] && pkgs+=("$tool")
         sudo dnf install -y "${pkgs[@]}"
     else
@@ -130,8 +132,8 @@ main() {
     case ":$PATH:" in *":$BIN:"*) ;; *) say "Add $BIN to your PATH to run lowrank from a terminal." ;; esac
     say "Start LowRank from your app menu, then click 'Install gamestate_integration_lowrank.cfg' and restart Dota 2."
     if [[ "${XDG_CURRENT_DESKTOP:-}" == *KDE* ]]; then
-        say "KDE: if Alt+L / Alt+H don't work in game, bind '$BIN/lowrank --toggle click' and '$BIN/lowrank --toggle hud'"
-        say "     in System Settings > Keyboard > Shortcuts > Add New > Command or Script."
+        say "KDE: if Alt+H doesn't work in game, bind '$BIN/lowrank --toggle hud' in System Settings > Keyboard >"
+        say "     Shortcuts > Add New > Command or Script. The tray icon may start under the hidden-icons arrow."
     fi
 }
 

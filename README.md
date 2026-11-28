@@ -30,22 +30,61 @@ the draft reader.
 Ubuntu 24.04. On Wayland prefer the install script: the AppImage's bundled GTK runs under XWayland, so the HUD
 can't use the overlay layer there.
 
-On Plasma (Wayland) the HUD is an overlay-layer surface, so it stays above fullscreen Dota and never takes
-keyboard focus. No KWin rule is needed. The draft reader takes screenshots with Spectacle, so no screen-share
-dialog appears. If Alt+L / Alt+H don't reach LowRank while Dota has focus, bind
-`lowrank --toggle click` and `lowrank --toggle hud` in System Settings > Keyboard > Shortcuts.
+On Plasma (Wayland) the HUD panels are overlay-layer surfaces, so they stay above fullscreen Dota and never
+take keyboard focus. No KWin rule is needed. If the hotkeys don't reach LowRank while Dota has focus, bind
+`lowrank --toggle hud` (and `lowrank --coach` if you use the coach) in System Settings > Keyboard > Shortcuts.
 On NVIDIA, LowRank turns off WebKit's DMA-BUF renderer by itself to avoid blank windows.
 
 In the LowRank window, click **Install gamestate_integration_lowrank.cfg** and restart Dota 2.
-Hotkeys: `Alt+L` click-through vs interactive, `Alt+H` show/hide the HUD.
+
+## HUD
+
+The HUD is three click-through panels; nothing on them takes clicks or keys:
+
+- **Left** (12 px from the left, 80 from the top): mode, clock, pull/stack/night strip, timers, pace, draft
+  and lane tips.
+- **Right** (y 300, over the shop): what to buy next with cost and time to afford it, counter items against
+  the enemy draft, teammates' next core items, and the coach tip. During strategy time it lists starting items
+  to buy before the horn.
+- **Bottom centre** (210 px above the bottom edge, above the ability bar): all ten Invoker spells with their
+  cooldowns, including swapped-out ones, when you play Invoker.
+
+Positions are tuned for 1920x1200; move each panel and set the opacity under **HUD position and look**.
+Pick Normal or Turbo under **Game mode** when the game doesn't report it.
+
+Hotkeys: `Alt+H` shows or hides all panels, `Ctrl+Alt+C` asks the coach for a tip (only while the coach is on).
+LowRank sits in the system tray (on Plasma it may start under the hidden-icons arrow): **Open LowRank**,
+**Show / hide HUD**, **Ask coach**, **Quit LowRank**. Closing the LowRank window hides it to the tray; Quit
+there, the **Quit LowRank** button, or `lowrank --quit` closes the app and the HUD. Starting `lowrank` again
+reopens the window. Without a tray (no AppIndicator library), closing the window quits.
+
+## Draft capture
+
+During hero selection and strategy time LowRank reads the hero portraits on the top bar; nothing is captured
+in game, where GSI provides the data. On KDE Wayland it uses Spectacle, which takes screenshots without a
+screen-share dialog, so **no permission prompt is expected**. Hyprland, Sway and niri use grim (Hyprland: the
+focused monitor only). Without either, or with the method set to **ScreenCast portal** under **Draft capture**,
+the XDG portal asks once per app run (`xdg-desktop-portal-kde` on Plasma). **Test capture** grabs one frame,
+reports the resolution and how many heroes it matched, and saves it as `capture-test.png` (owner-only) in the
+data dir; a test taken during a draft is the screenshot to calibrate the draft reader with (see below).
+
+## AI coach (optional, off by default)
+
+Under **AI coach** turn the coach on, paste a [Groq](https://console.groq.com/keys) key (or set `GROQ_API_KEY`)
+and click **Save and test**. Any OpenAI-compatible `/v1` endpoint works too, for example a local Ollama or LM
+Studio at `http://localhost:11434/v1` with no key; plain `http` is only allowed to localhost. The coach gets
+hero names, items, gold, the clock, the patch and the HUD's own suggestions, never your account ID, Steam name,
+GSI token or screenshots, and may only recommend items the HUD already lists. The key stays in
+`settings.json` (owner-only) and never reaches the webview; changing the endpoint clears it.
+
+Ask questions in the LowRank window, or get a short tip on the right panel from the tray or `Ctrl+Alt+C`.
+**Automatic tips** add one at strategy time and one every 5 game minutes, well inside Groq's free tier.
+Without a key or network, everything else works as before.
 
 Timer tables (`src-tauri/data/modes.json`) were checked against Valve's patch notes up to 7.42a. On every
 patch check (launch and every 6 hours) LowRank re-syncs hero, item, matchup and benchmark data. It also reads
 the notes of any newer patch and lists lines that mention timings in the LowRank window. Roshan, Aegis and
 Tormentor timers are left to the game, which shows them by the minimap since 7.38/7.40/7.42.
-
-In game the HUD also shows your teammates' next core items (from the heroes read off the draft screen)
-and, when you play Invoker, the cooldown of all ten spells, including ones you have swapped out.
 
 `cargo test` includes `tests/no_game_access.rs`, which fails if the code or its dependencies gain
 anything that reads or writes another process, injects into it, or sends input.

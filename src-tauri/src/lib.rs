@@ -1,3 +1,4 @@
+pub mod ai;
 pub mod db;
 pub mod draft;
 pub mod gsi;
@@ -12,15 +13,15 @@ use draft::{Layout, Matcher};
 use gsi::GameState;
 use meta::{Counters, CounterItem, ItemPick, LaneTip, Meta, Pace, Suggestion, TeamItems};
 use mode::{Mode, Profiles, Timer};
-use platform::{steam, ScreenCapturer};
+use platform::{steam, ScreenCapturer, Spot};
 use rusqlite::Connection;
 use serde::Serialize;
-use settings::Settings;
+use settings::{HudPlacement, Settings};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, ShortcutState};
 
@@ -37,6 +38,10 @@ struct App {
     syncing: AtomicBool,
     /// The HUD is a Wayland overlay-layer surface rather than a normal window.
     hud_layer: AtomicBool,
+    /// Closing the LowRank window only hides it when the tray can bring it back.
+    tray_ok: AtomicBool,
+    /// Keeps the capturer running outside the draft while the LowRank window tests it.
+    capture_test: AtomicBool,
     /// Lines from patches newer than modes.json that mention timings.
     timer_notes: RwLock<Vec<String>>,
     live: Mutex<Live>,
@@ -52,7 +57,11 @@ struct Live {
     draft_status: String,
     sync_status: String,
     gsi_error: String,
-    interactive: bool,
+    coach: Option<ai::CoachTip>,
+    coach_status: String,
+    coach_thinking: bool,
+    /// Last automatic-tip bucket asked for (see `ai::auto_bucket`).
+    coach_bucket: Option<i64>,
 }
 
 type State = Arc<App>;
@@ -97,8 +106,14 @@ struct Hud {
     stage: String,
     items: Vec<ItemPick>,
     status: String,
-    interactive: bool,
     opacity: f64,
+    coach: Option<ai::CoachTip>,
+    coach_status: String,
+    coach_thinking: bool,
+    #[serde(skip)]
+    allies: Vec<String>,
+    #[serde(skip)]
+    enemies: Vec<String>,
 }
 
 fn hud(app: &App) -> Hud {
@@ -154,9 +169,7 @@ fn hud(app: &App) -> Hud {
         vec![]
     };
     let (stage, items) = match me {
-        Some(h) if in_game => {
-            meta::item_plan(&meta, profile, h, gs)
-        }
+        Some(h) if in_game || gs.game_state == gsi::STRATEGY_TIME => meta::item_plan(&meta, profile, h, gs),
         _ => (String::new(), vec![]),
     };
     let (timers, strip) = if in_game { mode::timers(profile, gs.clock) } else { (vec![], vec![]) };
@@ -195,8 +208,12 @@ fn hud(app: &App) -> Hud {
         stage,
         items,
         status,
-        interactive: live.interactive,
         opacity,
+        coach: live.coach.clone(),
+        coach_status: live.coach_status.clone(),
+        coach_thinking: live.coach_thinking,
+        allies: dnames(&allies),
+        enemies: dnames(&enemies),
     }
 }
 
@@ -207,31 +224,118 @@ fn emit_hud(app: &AppHandle) {
 fn on_gsi(app: &AppHandle, payload: serde_json::Value) {
     let st = app.state::<State>();
     let gs = gsi::normalize(&payload);
-    {
+    let (account, bucket) = (gs.account_id, ai::auto_bucket(&gs.game_state, gs.clock));
+    let due = {
         let mut live = st.live.lock().unwrap();
         if gs.game_state == gsi::HERO_SELECTION && live.gs.game_state != gsi::HERO_SELECTION {
             let old = std::mem::take(&mut *live);
-            *live = Live {
-                sync_status: old.sync_status,
-                interactive: old.interactive,
-                slots: vec![None; 10],
-                ..Default::default()
-            };
+            *live = Live { sync_status: old.sync_status, slots: vec![None; 10], ..Default::default() };
         }
         if gs.hero.as_deref() == Some(invoker::HERO) {
             invoker::observe(&mut live.spell_ready, &gs);
         }
         live.gs = gs;
         live.updated_ms = now_ms();
-    }
-    let account = st.live.lock().unwrap().gs.account_id;
+        bucket.filter(|b| live.coach_bucket != Some(*b))
+    };
     let mut s = st.settings.lock().unwrap();
     if s.account_id.is_none() && account.is_some() {
         s.account_id = account;
         let _ = s.save();
     }
+    let auto = s.ai.enabled && s.ai.auto;
     drop(s);
+    if let Some(b) = due.filter(|_| auto) {
+        if coach_tip(app) {
+            st.live.lock().unwrap().coach_bucket = Some(b);
+        }
+    }
     emit_hud(app);
+}
+
+/// Game data for the coach; never the account ID, player name, GSI token or a screenshot.
+fn coach_input(st: &App) -> (String, Vec<(String, String)>) {
+    let h = hud(st);
+    let patch = db::kv_get(&st.db.lock().unwrap(), "patch").unwrap_or_else(|| st.profiles.patch.clone());
+    let live = st.live.lock().unwrap();
+    let meta = st.meta.read().unwrap();
+    let gs = &live.gs;
+    let roles = gs.hero.as_ref().and_then(|n| meta.by_name.get(n)).and_then(|id| meta.heroes.get(id));
+    let roles = roles.map(|x| x.roles.join(", ")).unwrap_or_default();
+    let owned: Vec<String> = gs.items.iter().map(|i| meta::item_dname(&meta, i)).collect();
+    let state = h.game_state.trim_start_matches("DOTA_GAMERULES_STATE_");
+    let mut lines = vec![
+        format!("patch={patch} mode={:?} state={state} clock={}s", h.mode, h.clock),
+        format!("hero={} ({roles})", h.hero.as_deref().unwrap_or("not picked yet")),
+        format!("gold={} gpm={} xpm={} last_hits={}", gs.gold, gs.gpm, gs.xpm, gs.last_hits),
+        format!("owned={}", owned.join(", ")),
+        format!("allies={}", h.allies.join(", ")),
+        format!("enemies={}", h.enemies.join(", ")),
+    ];
+    let list = |v: Vec<String>| v.join("; ");
+    if !h.items.is_empty() {
+        let eta = |e: Option<i64>| e.map_or("-".into(), |s| if s == 0 { "BUY".into() } else { format!("in {s}s") });
+        lines.push(format!("next ({})={}", h.stage, list(h.items.iter().map(|i| format!("{} ({}g, {})", i.dname, i.cost, eta(i.eta))).collect())));
+    }
+    if !h.pace.is_empty() {
+        lines.push(format!("pace={}", list(h.pace.iter().map(|p| format!("{} {} ({}th percentile)", p.label, p.value, p.pct)).collect())));
+    }
+    if let Some(d) = &h.draft {
+        if !d.picks.is_empty() {
+            lines.push(format!("suggested picks={}", list(d.picks.iter().map(|p| format!("{} ({})", p.dname, p.tags.join(" "))).collect())));
+        }
+        if !d.lane.is_empty() {
+            lines.push(format!("lane={}", list(d.lane.iter().map(|l| format!("{}: {}", l.dname, l.tips.join(" "))).collect())));
+        }
+    }
+    if !h.counter_items.is_empty() {
+        lines.push(format!("counters={}", list(h.counter_items.iter().map(|c| format!("{} vs {}", c.dname, c.vs.join(", "))).collect())));
+    }
+    if !h.team_items.is_empty() {
+        lines.push(format!("team={}", list(h.team_items.iter().map(|t| format!("{}: {}", t.dname, t.items.join(", "))).collect())));
+    }
+    let mut candidates: Vec<(String, String)> = h.items.iter().map(|i| (i.name.clone(), i.dname.clone())).collect();
+    for c in &h.counter_items {
+        if !candidates.iter().any(|(n, _)| *n == c.name) {
+            candidates.push((c.name.clone(), c.dname.clone()));
+        }
+    }
+    (lines.join("\n"), candidates)
+}
+
+/// Starts one automatic or hotkey tip in the background; false if the coach is off or already busy.
+fn coach_tip(app: &AppHandle) -> bool {
+    let st = app.state::<State>().inner().clone();
+    let ai = st.settings.lock().unwrap().ai.clone();
+    {
+        let mut live = st.live.lock().unwrap();
+        if !ai.enabled {
+            live.coach_status = "The coach is off; turn it on in the LowRank window.".into();
+        }
+        if !ai.enabled || live.coach_thinking {
+            return false;
+        }
+        live.coach_thinking = true;
+    }
+    let (data, candidates) = coach_input(&st);
+    emit_hud(app);
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let reply = ai::complete(&ai, ai::TIP_SYSTEM, &ai::tip_prompt(&data, &candidates), true).await;
+        {
+            let mut live = st.live.lock().unwrap();
+            live.coach_thinking = false;
+            match reply {
+                Ok(r) => {
+                    live.coach = Some(ai::parse_tip(&r.text, &candidates));
+                    live.coach_status = format!("Last tip used {} tokens", r.tokens);
+                }
+                Err(e) => live.coach_status = e,
+            }
+        }
+        emit_hud(&app);
+    });
+    true
 }
 
 const CAPTURE_STATES: [&str; 2] = [gsi::HERO_SELECTION, gsi::STRATEGY_TIME];
@@ -244,7 +348,7 @@ async fn draft_loop(app: AppHandle) {
         let in_draft = CAPTURE_STATES.contains(&st.live.lock().unwrap().gs.game_state.as_str());
         let st2 = st.clone();
         let read = tauri::async_runtime::spawn_blocking(move || {
-            st2.capturer.set_active(in_draft);
+            st2.capturer.set_active(in_draft || st2.capture_test.load(Ordering::SeqCst));
             if !in_draft {
                 return None;
             }
@@ -317,21 +421,60 @@ async fn sync_loop(app: AppHandle) {
     }
 }
 
-fn toggle_overlay(app: &AppHandle, what: &str) {
-    let Some(w) = app.get_webview_window("overlay") else { return };
-    let st = app.state::<State>();
-    match what {
-        "click" => {
-            let mut live = st.live.lock().unwrap();
-            live.interactive = !live.interactive;
-            // The HUD is never focusable, so clicks work without taking keyboard input from Dota.
-            let _ = w.set_ignore_cursor_events(!live.interactive);
-        }
-        _ => {
-            let _ = if w.is_visible().unwrap_or(true) { w.hide() } else { w.show() };
+/// (window label, spot, layer-shell namespace) for each HUD panel.
+fn panels(at: HudPlacement) -> [(&'static str, Spot, &'static str); 3] {
+    [
+        ("overlay", Spot::Top { right: at.right, x: at.x, y: at.y }, "lowrank-hud"),
+        ("items", Spot::Top { right: at.items.right, x: at.items.x, y: at.items.y }, "lowrank-items"),
+        ("invoker", Spot::BottomCenter { bottom: at.invoker_bottom }, "lowrank-invoker"),
+    ]
+}
+
+fn toggle_panels(app: &AppHandle) {
+    let show = app.get_webview_window("overlay").is_some_and(|w| !w.is_visible().unwrap_or(true));
+    for w in ["overlay", "items", "invoker"].iter().filter_map(|l| app.get_webview_window(l)) {
+        if show {
+            let _ = w.show();
+            let _ = w.set_ignore_cursor_events(true);
+        } else {
+            let _ = w.hide();
         }
     }
-    emit_hud(app);
+}
+
+fn show_main(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+}
+
+const COACH_KEY: &str = "ctrl+alt+c";
+
+fn build_tray(app: &tauri::App) -> tauri::Result<()> {
+    use tauri::menu::{Menu, MenuItem};
+    let item = |id: &str, text: &str| MenuItem::with_id(app, id, text, true, None::<&str>);
+    let menu = Menu::with_items(
+        app,
+        &[&item("open", "Open LowRank")?, &item("hud", "Show / hide HUD")?, &item("coach", "Ask coach")?, &item("quit", "Quit LowRank")?],
+    )?;
+    let mut tray = tauri::tray::TrayIconBuilder::with_id("lowrank").tooltip("LowRank").menu(&menu).on_menu_event(|app, e| {
+        match e.id().as_ref() {
+            "open" => show_main(app),
+            "hud" => toggle_panels(app),
+            "coach" => {
+                coach_tip(app);
+            }
+            "quit" => app.exit(0),
+            _ => {}
+        }
+    });
+    if let Some(icon) = app.default_window_icon() {
+        tray = tray.icon(icon.clone());
+    }
+    tray.build(app)?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -346,8 +489,13 @@ fn set_mode(app: AppHandle, mode: Option<Mode>) {
 }
 
 #[tauri::command]
-fn overlay(app: AppHandle, what: String) {
-    toggle_overlay(&app, &what);
+fn toggle_hud(app: AppHandle) {
+    toggle_panels(&app);
+}
+
+#[tauri::command]
+fn quit(app: AppHandle) {
+    app.exit(0);
 }
 
 #[derive(Serialize)]
@@ -372,16 +520,32 @@ struct SetupInfo {
     tables_patch: String,
     timer_notes: Vec<String>,
     hud_layer: bool,
+    tray: bool,
     exe: String,
-    hud: settings::HudPlacement,
+    hud: HudPlacement,
+    capture_method: settings::CaptureMethod,
+    capture_backend: String,
+    capture_status: String,
+    ai: AiInfo,
+}
+
+/// The coach settings minus the key, which never leaves the backend.
+#[derive(Serialize)]
+struct AiInfo {
+    enabled: bool,
+    auto: bool,
+    base_url: String,
+    model: String,
+    /// "saved", "env" (GROQ_API_KEY) or "" for none.
+    key: &'static str,
 }
 
 #[tauri::command]
 fn setup_info(st: tauri::State<State>) -> SetupInfo {
     let s = st.settings.lock().unwrap().clone();
-    let (sync_status, gsi_error) = {
+    let (sync_status, gsi_error, capture_status) = {
         let live = st.live.lock().unwrap();
-        (live.sync_status.clone(), live.gsi_error.clone())
+        (live.sync_status.clone(), live.gsi_error.clone(), live.draft_status.clone())
     };
     let portraits = st.matcher.read().unwrap().len();
     let dir = steam::find_dota_gsi_dir();
@@ -405,7 +569,18 @@ fn setup_info(st: tauri::State<State>) -> SetupInfo {
         config_dir: settings::config_dir().display().to_string(),
         mock_draft: st.mock_draft.as_ref().map(|p| p.display().to_string()),
         hud_layer: st.hud_layer.load(Ordering::Relaxed),
+        tray: st.tray_ok.load(Ordering::Relaxed),
         hud: s.hud,
+        capture_method: s.capture,
+        capture_backend: st.capturer.describe(),
+        capture_status,
+        ai: AiInfo {
+            enabled: s.ai.enabled,
+            auto: s.ai.auto,
+            key: ai::key(&s.ai).1,
+            base_url: s.ai.base_url,
+            model: s.ai.model,
+        },
         exe: std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "lowrank".into()),
         tables_patch: st.profiles.patch.clone(),
         timer_notes: st.timer_notes.read().unwrap().clone(),
@@ -432,7 +607,7 @@ fn save_settings(st: tauri::State<State>, bind: String, account_id: Option<u32>)
 }
 
 #[tauri::command]
-fn set_hud_placement(app: AppHandle, placement: settings::HudPlacement) -> Result<(), String> {
+fn set_hud_placement(app: AppHandle, placement: HudPlacement) -> Result<(), String> {
     let st = app.state::<State>();
     let at = placement.clamped();
     {
@@ -440,11 +615,125 @@ fn set_hud_placement(app: AppHandle, placement: settings::HudPlacement) -> Resul
         s.hud = at;
         s.save().map_err(|e| e.to_string())?;
     }
-    if let Some(w) = app.get_webview_window("overlay") {
-        platform::place_hud(&w, at, st.hud_layer.load(Ordering::Relaxed));
+    for (label, spot, _) in panels(at) {
+        if let Some(w) = app.get_webview_window(label) {
+            platform::place_panel(&w, spot, st.hud_layer.load(Ordering::Relaxed));
+        }
     }
     emit_hud(&app);
     Ok(())
+}
+
+#[tauri::command]
+fn set_capture(st: tauri::State<State>, method: settings::CaptureMethod) -> Result<(), String> {
+    st.capturer.set_method(method);
+    let mut s = st.settings.lock().unwrap();
+    s.capture = method;
+    s.save().map_err(|e| e.to_string())
+}
+
+#[derive(Serialize)]
+struct CaptureTest {
+    backend: String,
+    width: u32,
+    height: u32,
+    heroes: usize,
+    saved: String,
+    note: String,
+}
+
+#[tauri::command]
+async fn test_capture(app: AppHandle) -> Result<CaptureTest, String> {
+    let st = app.state::<State>().inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        st.capture_test.store(true, Ordering::SeqCst);
+        // With the portal this waits for the screen-share dialog, then for its first frame.
+        st.capturer.set_active(true);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let frame = loop {
+            match st.capturer.capture() {
+                Ok(f) => break Ok(f),
+                Err(e) if Instant::now() >= deadline => break Err(e),
+                Err(_) => std::thread::sleep(Duration::from_millis(200)),
+            }
+        };
+        st.capture_test.store(false, Ordering::SeqCst);
+        let frame = frame.map_err(|e| format!("{e:#}"))?;
+        let matcher = st.matcher.read().unwrap();
+        let heroes = draft::read_slots(&frame, &st.layout, &matcher).iter().flatten().count();
+        let in_draft = CAPTURE_STATES.contains(&st.live.lock().unwrap().gs.game_state.as_str());
+        let note = if matcher.len() == 0 {
+            "No hero portraits cached yet; run Sync now."
+        } else if !in_draft {
+            "Not in a draft, so hero matches mean little."
+        } else {
+            ""
+        };
+        let mut png = vec![];
+        frame.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).map_err(|e| e.to_string())?;
+        let path = settings::data_dir().join("capture-test.png");
+        settings::write_private(&path, png).map_err(|e| e.to_string())?;
+        Ok(CaptureTest {
+            backend: st.capturer.describe(),
+            width: frame.width(),
+            height: frame.height(),
+            heroes,
+            saved: path.display().to_string(),
+            note: note.into(),
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn save_ai(
+    app: AppHandle,
+    enabled: bool,
+    auto: bool,
+    base_url: String,
+    model: String,
+    api_key: Option<String>,
+) -> Result<(), String> {
+    ai::check_base_url(&base_url)?;
+    if model.trim().is_empty() {
+        return Err("Enter a model name".into());
+    }
+    let st = app.state::<State>();
+    let mut s = st.settings.lock().unwrap();
+    let base_url = base_url.trim().to_string();
+    // A key saved for one endpoint is never sent to another.
+    let api_key = match api_key {
+        Some(k) => k.trim().to_string(),
+        None if base_url == s.ai.base_url => s.ai.api_key.clone(),
+        None => String::new(),
+    };
+    s.ai = settings::AiSettings { enabled, auto, base_url, model: model.trim().into(), api_key };
+    s.save().map_err(|e| e.to_string())?;
+    drop(s);
+    let keys = app.global_shortcut();
+    let _ = if enabled { keys.register(COACH_KEY) } else { keys.unregister(COACH_KEY) };
+    Ok(())
+}
+
+#[tauri::command]
+async fn test_ai(app: AppHandle) -> Result<String, String> {
+    let ai = app.state::<State>().settings.lock().unwrap().ai.clone();
+    let started = Instant::now();
+    let r = ai::complete(&ai, "Reply with one word.", "Say OK.", false).await?;
+    Ok(format!("{} answered \"{}\" in {} ms", ai.model, ai::cut(&r.text, 60), started.elapsed().as_millis()))
+}
+
+#[tauri::command]
+async fn ask_coach(app: AppHandle, question: String) -> Result<String, String> {
+    let st = app.state::<State>().inner().clone();
+    let ai = st.settings.lock().unwrap().ai.clone();
+    if !ai.enabled {
+        return Err("Turn the coach on first.".into());
+    }
+    let (data, _) = coach_input(&st);
+    let r = ai::complete(&ai, ai::ASK_SYSTEM, &ai::ask_prompt(&data, &question), false).await?;
+    Ok(ai::cut(&r.text, 2000).to_string())
 }
 
 #[tauri::command]
@@ -454,10 +743,19 @@ fn sync_now(app: AppHandle) {
 
 pub fn run(mock_draft: Option<PathBuf>) {
     tauri::Builder::default()
-        // A second `lowrank --toggle hud|click` (bound to a desktop shortcut) lands here and exits.
+        // A second `lowrank [--toggle hud | --coach | --quit]` (e.g. bound to a desktop shortcut) lands here and exits.
         .plugin(tauri_plugin_single_instance::init(|app, argv, _| {
-            if let Some(what) = argv.iter().position(|a| a == "--toggle").and_then(|i| argv.get(i + 1)) {
-                toggle_overlay(app, if what == "click" { "click" } else { "visible" });
+            let has = |flag: &str| argv.iter().any(|a| a == flag);
+            if has("--quit") {
+                app.exit(0);
+            } else if has("--coach") {
+                coach_tip(app);
+            } else if has("--toggle") {
+                if has("hud") {
+                    toggle_panels(app);
+                }
+            } else {
+                show_main(app);
             }
         }))
         .plugin(
@@ -466,10 +764,10 @@ pub fn run(mock_draft: Option<PathBuf>) {
                     if event.state() != ShortcutState::Pressed {
                         return;
                     }
-                    if shortcut.matches(Modifiers::ALT, Code::KeyL) {
-                        toggle_overlay(app, "click");
-                    } else if shortcut.matches(Modifiers::ALT, Code::KeyH) {
-                        toggle_overlay(app, "visible");
+                    if shortcut.matches(Modifiers::ALT, Code::KeyH) {
+                        toggle_panels(app);
+                    } else if shortcut.matches(Modifiers::CONTROL | Modifiers::ALT, Code::KeyC) {
+                        coach_tip(app);
                     }
                 })
                 .build(),
@@ -485,10 +783,12 @@ pub fn run(mock_draft: Option<PathBuf>) {
                 profiles: settings::data_file("modes.json", include_str!("../data/modes.json"))?,
                 counters: settings::data_file("counters.json", include_str!("../data/counters.json"))?,
                 layout,
-                capturer: platform::screen_capturer(mock_draft.clone()),
+                capturer: platform::screen_capturer(mock_draft.clone(), settings.capture),
                 mock_draft,
                 syncing: AtomicBool::new(false),
                 hud_layer: AtomicBool::new(false),
+                tray_ok: AtomicBool::new(false),
+                capture_test: AtomicBool::new(false),
                 timer_notes: Default::default(),
                 live: Mutex::new(Live { slots: vec![None; 10], ..Default::default() }),
                 settings: Mutex::new(settings.clone()),
@@ -496,12 +796,24 @@ pub fn run(mock_draft: Option<PathBuf>) {
             reload_data(&state);
             app.manage(state);
 
-            if let Some(w) = app.get_webview_window("overlay") {
-                let layer = platform::show_hud(&w, settings.hud);
-                app.state::<State>().hud_layer.store(layer, Ordering::Relaxed);
-                w.set_ignore_cursor_events(true)?;
+            for (label, spot, namespace) in panels(settings.hud) {
+                if let Some(w) = app.get_webview_window(label) {
+                    let layer = platform::show_panel(&w, spot, namespace);
+                    // The HUD has nothing to click; every click goes to the game.
+                    w.set_ignore_cursor_events(true)?;
+                    if label == "overlay" {
+                        app.state::<State>().hud_layer.store(layer, Ordering::Relaxed);
+                    }
+                }
             }
-            if let Err(e) = app.global_shortcut().register_multiple(["alt+l", "alt+h"]) {
+            // libappindicator panics, rather than returning an error, when no appindicator library is installed.
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build_tray(app))) {
+                Ok(Ok(())) => app.state::<State>().tray_ok.store(true, Ordering::Relaxed),
+                Ok(Err(e)) => eprintln!("tray unavailable: {e}"),
+                Err(_) => eprintln!("tray unavailable: no appindicator library"),
+            }
+            let keys = if settings.ai.enabled { vec!["alt+h", COACH_KEY] } else { vec!["alt+h"] };
+            if let Err(e) = app.global_shortcut().register_multiple(keys) {
                 eprintln!("global shortcuts unavailable: {e}");
             }
 
@@ -520,14 +832,32 @@ pub fn run(mock_draft: Option<PathBuf>) {
             tauri::async_runtime::spawn(sync_loop(app.handle().clone()));
             Ok(())
         })
+        .on_window_event(|w, e| {
+            if let (tauri::WindowEvent::CloseRequested { api, .. }, "main") = (e, w.label()) {
+                let app = w.app_handle();
+                if app.try_state::<State>().is_some_and(|st| st.tray_ok.load(Ordering::Relaxed)) {
+                    api.prevent_close();
+                    let _ = w.hide();
+                } else {
+                    // Without a tray the HUD windows would outlive the only way to quit.
+                    app.exit(0);
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             get_hud,
             set_mode,
-            overlay,
+            toggle_hud,
+            quit,
             setup_info,
             install_gsi_cfg,
             save_settings,
             set_hud_placement,
+            set_capture,
+            test_capture,
+            save_ai,
+            test_ai,
+            ask_coach,
             sync_now
         ])
         .run(tauri::generate_context!())

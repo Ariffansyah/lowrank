@@ -5,7 +5,7 @@ mod overlay;
 pub mod steam;
 
 pub use capture::{screen_capturer, ScreenCapturer};
-pub use overlay::{place_hud, show_hud};
+pub use overlay::{place_panel, show_panel, Spot};
 
 pub fn os() -> &'static str {
     std::env::consts::OS

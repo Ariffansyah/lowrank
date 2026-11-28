@@ -7,12 +7,13 @@ import "@fontsource/ibm-plex-sans/600.css";
 import "@fontsource/jetbrains-mono/400.css";
 import "@fontsource/jetbrains-mono/600.css";
 import "./styles.css";
-import { Hud } from "./hud";
+import { InvokerHud, ItemsHud, MainHud } from "./hud";
 import { Companion } from "./companion";
 
-const overlay = getCurrentWebviewWindow().label === "overlay";
-document.body.classList.add(overlay ? "overlay" : "companion");
+const label = getCurrentWebviewWindow().label;
+document.body.classList.add(label === "main" ? "companion" : "overlay");
 
-createRoot(document.getElementById("root")!).render(
-  <StrictMode>{overlay ? <Hud /> : <Companion />}</StrictMode>,
-);
+const page =
+  label === "main" ? <Companion /> : label === "items" ? <ItemsHud /> : label === "invoker" ? <InvokerHud /> : <MainHud />;
+
+createRoot(document.getElementById("root")!).render(<StrictMode>{page}</StrictMode>);

@@ -1,17 +1,27 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
-import { useHud, useNow, type HudPlacement, type SetupInfo } from "./api";
+import {
+  useHud,
+  useNow,
+  type CaptureMethod,
+  type CaptureTest,
+  type HudPlacement,
+  type HudState,
+  type PanelSpot,
+  type SetupInfo,
+} from "./api";
 
+const HUD_TITLES = "^(LowRank HUD|LowRank Items|LowRank Invoker)$";
+
+// Only for setups without the overlay layer. Every panel places itself, so no rule sets a size or position.
 const COMPOSITOR_RULES: { name: string; code: string }[] = [
   {
     name: "Hyprland 0.55+ (hyprland.lua)",
     code: `hl.window_rule({
-    match       = { title = "^(LowRank HUD)$" },
+    match       = { title = "${HUD_TITLES}" },
     float       = true,
     pin         = true,
-    size        = { 300, 700 },
-    move        = { 12, 80 },
     no_focus    = true,
     no_shadow   = true,
     no_blur     = true,
@@ -21,24 +31,14 @@ const COMPOSITOR_RULES: { name: string; code: string }[] = [
   },
   {
     name: "Hyprland (hyprland.conf)",
-    code: `windowrule = float, title:^(LowRank HUD)$
-windowrule = pin, title:^(LowRank HUD)$
-windowrule = size 300 700, title:^(LowRank HUD)$
-windowrule = move 12 80, title:^(LowRank HUD)$
-windowrule = nofocus, title:^(LowRank HUD)$
-windowrule = noshadow, title:^(LowRank HUD)$
-windowrule = noblur, title:^(LowRank HUD)$
-windowrule = noborder, title:^(LowRank HUD)$`,
+    code: ["float", "pin", "nofocus", "noshadow", "noblur", "noborder"].map((r) => `windowrule = ${r}, title:${HUD_TITLES}`).join("\n"),
   },
   {
     name: "Niri (config.kdl)",
     code: `window-rule {
-    match title="^LowRank HUD$"
+    match title="${HUD_TITLES}"
     open-floating true
     open-focused false
-    default-column-width { fixed 300; }
-    default-window-height { fixed 700; }
-    default-floating-position x=12 y=80 relative-to="top-left"
     draw-border-with-background false
     shadow { off; }
 }`,
@@ -47,8 +47,8 @@ windowrule = noborder, title:^(LowRank HUD)$`,
     name: "KWin on X11 (Window Rules, import as .kwinrule)",
     code: `[LowRank HUD]
 Description=LowRank HUD
-title=LowRank HUD
-titlematch=1
+title=${HUD_TITLES}
+titlematch=3
 type=16
 typerule=2
 above=true
@@ -59,44 +59,45 @@ skippager=true
 skippagerrule=2
 acceptfocus=false
 acceptfocusrule=2
-position=12,80
-positionrule=2
-size=300,700
-sizerule=2
 noborder=true
 noborderrule=2`,
   },
   {
     name: "COSMIC",
     code: `Settings > Desktop > Window management > Floating window exceptions:
-add the title "LowRank HUD", then right-click its header once
-and enable "Always on top" and "Sticky".`,
+add the titles "LowRank HUD", "LowRank Items" and "LowRank Invoker",
+then right-click each header once and enable "Always on top" and "Sticky".`,
   },
 ];
 
-const PLACES: { name: string; at: Pick<HudPlacement, "right" | "x" | "y"> }[] = [
+type Preset = { name: string; at: PanelSpot };
+
+const MAIN_PLACES: Preset[] = [
   { name: "Top left", at: { right: false, x: 12, y: 80 } },
   { name: "Middle left", at: { right: false, x: 12, y: 320 } },
   { name: "Top right", at: { right: true, x: 12, y: 80 } },
   { name: "Middle right", at: { right: true, x: 12, y: 320 } },
 ];
 
-function Placement({ initial }: { initial: HudPlacement }) {
-  const [at, setAt] = useState(initial);
-  const apply = (next: HudPlacement) => {
-    setAt(next);
-    invoke("set_hud_placement", { placement: next });
-  };
-  const num = (v: string) => Math.max(0, Math.round(Number(v) || 0));
+const ITEM_PLACES: Preset[] = [
+  { name: "Right middle", at: { right: true, x: 12, y: 300 } },
+  { name: "Right top", at: { right: true, x: 12, y: 80 } },
+  { name: "Left middle", at: { right: false, x: 12, y: 320 } },
+];
+
+const num = (v: string) => Math.max(0, Math.round(Number(v) || 0));
+
+function SpotFields({ title, at, presets, onChange }: { title: string; at: PanelSpot; presets: Preset[]; onChange: (s: PanelSpot) => void }) {
   return (
-    <div className="space-y-3">
+    <fieldset className="space-y-2">
+      <legend className="mb-2 text-xs font-medium text-ink">{title}</legend>
       <div className="flex flex-wrap gap-2">
-        {PLACES.map((p) => {
+        {presets.map((p) => {
           const on = p.at.right === at.right && p.at.x === at.x && p.at.y === at.y;
           return (
             <button
               key={p.name}
-              onClick={() => apply({ ...at, ...p.at })}
+              onClick={() => onChange(p.at)}
               aria-pressed={on}
               className={`rounded-md border px-3 py-1.5 text-sm ${
                 on ? "border-amber/70 text-amber" : "border-line bg-raised text-ink hover:border-amber/60"
@@ -109,18 +110,46 @@ function Placement({ initial }: { initial: HudPlacement }) {
       </div>
       <div className="grid grid-cols-3 gap-3">
         <Field label="Side">
-          <select className={inputCls} value={at.right ? "right" : "left"} onChange={(e) => apply({ ...at, right: e.target.value === "right" })}>
+          <select className={inputCls} value={at.right ? "right" : "left"} onChange={(e) => onChange({ ...at, right: e.target.value === "right" })}>
             <option value="left">Left</option>
             <option value="right">Right</option>
           </select>
         </Field>
         <Field label="From the side (px)">
-          <input className={inputCls} type="number" min={0} value={at.x} onChange={(e) => apply({ ...at, x: num(e.target.value) })} />
+          <input className={inputCls} type="number" min={0} value={at.x} onChange={(e) => onChange({ ...at, x: num(e.target.value) })} />
         </Field>
         <Field label="From the top (px)">
-          <input className={inputCls} type="number" min={0} value={at.y} onChange={(e) => apply({ ...at, y: num(e.target.value) })} />
+          <input className={inputCls} type="number" min={0} value={at.y} onChange={(e) => onChange({ ...at, y: num(e.target.value) })} />
         </Field>
       </div>
+    </fieldset>
+  );
+}
+
+function Placement({ initial }: { initial: HudPlacement }) {
+  const [at, setAt] = useState(initial);
+  const apply = (next: HudPlacement) => {
+    setAt(next);
+    invoke("set_hud_placement", { placement: next });
+  };
+  return (
+    <div className="space-y-4">
+      <SpotFields
+        title="Timers and draft"
+        at={{ right: at.right, x: at.x, y: at.y }}
+        presets={MAIN_PLACES}
+        onChange={(s) => apply({ ...at, ...s })}
+      />
+      <SpotFields title="Buy list" at={at.items} presets={ITEM_PLACES} onChange={(items) => apply({ ...at, items })} />
+      <Field label="Invoker spells: centred, px above the bottom edge">
+        <input
+          className={`${inputCls} w-32`}
+          type="number"
+          min={0}
+          value={at.invoker_bottom}
+          onChange={(e) => apply({ ...at, invoker_bottom: num(e.target.value) })}
+        />
+      </Field>
       <Field label={`Panel opacity ${Math.round(at.opacity * 100)}%`}>
         <input
           type="range"
@@ -132,10 +161,203 @@ function Placement({ initial }: { initial: HudPlacement }) {
         />
       </Field>
       <p className="text-xs text-dim">
-        Changes apply to the HUD right away. The right side sits over the shop while it is open; the bottom corners are left free
-        for the minimap and the shop button.
+        Changes apply to the HUD right away. The buy list sits over the shop while it is open; the bottom corners are left
+        free for the minimap and the shop button. Raise the Invoker offset if it covers your ability bar.
       </p>
     </div>
+  );
+}
+
+function GameMode({ hud }: { hud: HudState | null }) {
+  const manual = hud?.mode_source === "manual";
+  const choices: { label: string; mode: "normal" | "turbo" | null }[] = [
+    { label: "Auto", mode: null },
+    { label: "Normal", mode: "normal" },
+    { label: "Turbo", mode: "turbo" },
+  ];
+  return (
+    <>
+      <div className="flex gap-2">
+        {choices.map((c) => {
+          const on = c.mode === null ? !manual : manual && hud?.mode === c.mode;
+          return (
+            <button
+              key={c.label}
+              onClick={() => invoke("set_mode", { mode: c.mode })}
+              aria-pressed={on}
+              className={`rounded-md border px-3 py-1.5 text-sm ${
+                on ? "border-amber/70 text-amber" : "border-line bg-raised text-ink hover:border-amber/60"
+              }`}
+            >
+              {c.label}
+            </button>
+          );
+        })}
+      </div>
+      <p className="text-xs text-dim">
+        {hud?.mode_source === "gsi"
+          ? `Auto: the game reports ${hud.mode}.`
+          : hud?.mode_source === "manual"
+            ? `Forced to ${hud.mode} until you pick Auto.`
+            : "Auto: the game has not reported a mode, so the HUD assumes normal. Pick Turbo here if you queue Turbo."}
+      </p>
+    </>
+  );
+}
+
+const METHODS: { value: CaptureMethod; label: string }[] = [
+  { value: "auto", label: "Auto (screenshot tool, portal if none works)" },
+  { value: "tool", label: "Screenshot tool only (Spectacle or grim)" },
+  { value: "portal", label: "ScreenCast portal (asks for permission)" },
+];
+
+function Capture({ info, refresh }: { info: SetupInfo; refresh: () => void }) {
+  const [method, setMethod] = useState(info.capture_method);
+  const [result, setResult] = useState("");
+  const [busy, setBusy] = useState(false);
+  const change = async (m: CaptureMethod) => {
+    setMethod(m);
+    await invoke("set_capture", { method: m });
+    refresh();
+  };
+  const test = async () => {
+    setBusy(true);
+    setResult(method === "portal" ? "Waiting for the screen-share dialog…" : "Capturing…");
+    try {
+      const t = await invoke<CaptureTest>("test_capture");
+      setResult(`${t.backend}: ${t.width}x${t.height}, ${t.heroes}/10 heroes matched. ${t.note} Saved to ${t.saved}`);
+    } catch (e) {
+      setResult(`Capture failed: ${e}`);
+    }
+    setBusy(false);
+    refresh();
+  };
+  return (
+    <>
+      {info.wayland && !info.mock_draft && (
+        <Field label="Capture method">
+          <select className={inputCls} value={method} onChange={(e) => change(e.target.value as CaptureMethod)}>
+            {METHODS.map((m) => (
+              <option key={m.value} value={m.value}>
+                {m.label}
+              </option>
+            ))}
+          </select>
+        </Field>
+      )}
+      <dl className="grid grid-cols-[auto_1fr] gap-x-6 gap-y-1 font-mono text-xs">
+        <dt className="text-dim">Last capture by</dt>
+        <dd>{info.capture_backend}</dd>
+        <dt className="text-dim">Last draft read</dt>
+        <dd className="break-words">{info.capture_status || "no draft yet"}</dd>
+      </dl>
+      <Btn onClick={test} disabled={busy}>
+        Test capture
+      </Btn>
+      {result && <p className="break-words text-xs text-amber">{result}</p>}
+      <p className="text-xs text-dim">
+        LowRank only reads the hero portraits on the top bar during hero selection and strategy time; in-game data comes from
+        GSI. On KDE, Spectacle takes these screenshots without a screen-share dialog, so no permission prompt is expected. The
+        ScreenCast portal asks once per app run. The test saves the frame so you can check it or calibrate the draft reader.
+      </p>
+    </>
+  );
+}
+
+const MODELS = ["openai/gpt-oss-120b", "openai/gpt-oss-20b"];
+
+function CoachSettings({ info, hud, refresh }: { info: SetupInfo; hud: HudState | null; refresh: () => Promise<SetupInfo> }) {
+  const [enabled, setEnabled] = useState(info.ai.enabled);
+  const [auto, setAuto] = useState(info.ai.auto);
+  const [base, setBase] = useState(info.ai.base_url);
+  const [model, setModel] = useState(info.ai.model);
+  const [key, setKey] = useState("");
+  const [note, setNote] = useState("");
+  const [question, setQuestion] = useState("");
+  const [answer, setAnswer] = useState("");
+  const [asking, setAsking] = useState(false);
+
+  // `apiKey` null keeps the saved key, "" clears it.
+  const save = async (apiKey: string | null = key.trim() || null) => {
+    await invoke("save_ai", { enabled, auto, baseUrl: base, model, apiKey });
+    setKey("");
+    await refresh();
+  };
+  const run = async (what: () => Promise<string>) => {
+    try {
+      setNote(await what());
+    } catch (e) {
+      setNote(`${e}`);
+    }
+  };
+  const ask = async () => {
+    setAsking(true);
+    try {
+      setAnswer(await invoke<string>("ask_coach", { question }));
+    } catch (e) {
+      setAnswer(`${e}`);
+    }
+    setAsking(false);
+  };
+  const keyHint =
+    info.ai.key === "saved" ? "saved; leave blank to keep" : info.ai.key === "env" ? "using GROQ_API_KEY" : "none (fine for local servers)";
+  return (
+    <>
+      <div className="flex flex-wrap gap-6">
+        <label className="flex items-center gap-2">
+          <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} className="accent-amber" />
+          Coach on
+        </label>
+        <label className="flex items-center gap-2">
+          <input type="checkbox" checked={auto} onChange={(e) => setAuto(e.target.checked)} className="accent-amber" />
+          Automatic tips (strategy time, then every 5 minutes)
+        </label>
+      </div>
+      <div className="grid grid-cols-2 gap-3">
+        <Field label="Endpoint (OpenAI-compatible /v1)">
+          <input className={inputCls} value={base} onChange={(e) => setBase(e.target.value)} spellCheck={false} />
+        </Field>
+        <Field label="Model">
+          <input className={inputCls} value={model} onChange={(e) => setModel(e.target.value)} list="coach-models" spellCheck={false} />
+          <datalist id="coach-models">
+            {MODELS.map((m) => (
+              <option key={m} value={m} />
+            ))}
+          </datalist>
+        </Field>
+      </div>
+      <Field label={`API key (${keyHint})`}>
+        <input className={inputCls} type="password" value={key} onChange={(e) => setKey(e.target.value)} autoComplete="off" />
+      </Field>
+      <div className="flex flex-wrap gap-2">
+        <Btn onClick={() => run(async () => (await save(), "Saved."))}>Save</Btn>
+        <Btn onClick={() => run(async () => (await save(), await invoke<string>("test_ai")))}>Save and test</Btn>
+        <Btn onClick={() => run(async () => (await save(""), "Key cleared."))} disabled={info.ai.key !== "saved"}>
+          Clear key
+        </Btn>
+      </div>
+      {(note || hud?.coach_status) && <p className="break-words text-xs text-amber">{note || hud?.coach_status}</p>}
+      <div className="flex gap-2">
+        <input
+          className={`${inputCls} flex-1`}
+          value={question}
+          onChange={(e) => setQuestion(e.target.value)}
+          onKeyDown={(e) => e.key === "Enter" && question.trim() && !asking && ask()}
+          placeholder="Ask about this game, e.g. what to buy against their burst"
+          aria-label="Question for the coach"
+        />
+        <Btn onClick={ask} disabled={!info.ai.enabled || asking || !question.trim()}>
+          {asking ? "Asking…" : "Ask"}
+        </Btn>
+      </div>
+      {answer && <p className="whitespace-pre-wrap rounded-md border border-line bg-page p-3 text-sm">{answer}</p>}
+      <p className="text-xs text-dim">
+        Sends hero names, items, gold, clock and patch to the endpoint above; never your account ID, Steam name, GSI token or
+        screenshots. The coach only explains and ranks the HUD's own picks. Groq's free tier covers automatic tips. A local
+        server (Ollama, LM Studio) needs no key; plain http is only allowed to localhost. Changing the endpoint clears the
+        saved key. <kbd className="font-mono text-ink">Ctrl+Alt+C</kbd> or the tray asks for a tip on the HUD.
+      </p>
+    </>
   );
 }
 
@@ -148,7 +370,7 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
   );
 }
 
-function Btn({ onClick, children, disabled }: { onClick: () => void; children: ReactNode; disabled?: boolean }) {
+function Btn({ onClick, children, disabled }: { onClick: () => unknown; children: ReactNode; disabled?: boolean }) {
   return (
     <button
       onClick={onClick}
@@ -249,7 +471,15 @@ export function Companion() {
           GSI {info.bind}:{info.port}
           {lastPayload === null ? ", no payload yet" : `, last payload ${lastPayload}s ago`}
         </span>
+        <span className="ml-auto self-center">
+          <Btn onClick={() => invoke("quit")}>Quit LowRank</Btn>
+        </span>
       </header>
+      <p className="-mt-2 text-xs text-dim">
+        {info.tray
+          ? "Closing this window keeps LowRank and the HUD running in the system tray; quit from the tray or the button above."
+          : "No system tray here, so closing this window quits LowRank and the HUD."}
+      </p>
       {info.gsi_error && <p className="rounded-md border border-dire/60 px-3 py-2 text-sm text-dire">{info.gsi_error}</p>}
       {msg && <p className="rounded-md border border-amber/50 px-3 py-2 text-sm text-amber">{msg}</p>}
 
@@ -283,18 +513,21 @@ export function Companion() {
         <Btn onClick={save}>Save</Btn>
       </Section>
 
+      <Section title="Game mode">
+        <GameMode hud={hud} />
+      </Section>
+
       <Section title="HUD position and look">
         <Placement initial={info.hud} />
       </Section>
 
       <Section title="Overlay">
         <p className="text-dim">
-          <kbd className="font-mono text-ink">Alt+L</kbd> switches the HUD between click-through and interactive.{" "}
-          <kbd className="font-mono text-ink">Alt+H</kbd> shows or hides it.
+          The HUD never takes clicks or keys; everything goes to the game. <kbd className="font-mono text-ink">Alt+H</kbd> shows
+          or hides all three panels.
         </p>
         <div className="flex gap-2">
-          <Btn onClick={() => invoke("overlay", { what: "click" })}>Toggle click-through</Btn>
-          <Btn onClick={() => invoke("overlay", { what: "visible" })}>Show / hide HUD</Btn>
+          <Btn onClick={() => invoke("toggle_hud")}>Show / hide HUD</Btn>
         </div>
         {info.os === "windows" && (
           <p className="text-dim">Run Dota 2 in Borderless Window mode. Exclusive fullscreen draws over every overlay.</p>
@@ -305,15 +538,16 @@ export function Companion() {
               {info.hud_layer
                 ? "The HUD runs on the Wayland overlay layer: it stays above fullscreen Dota, never takes keyboard focus, and needs no window rules."
                 : info.wayland
-                  ? "This compositor has no overlay layer (layer-shell), so add a rule for the \"LowRank HUD\" window below."
+                  ? "This compositor has no overlay layer (layer-shell), so add a rule for the three LowRank HUD windows below."
                   : "X11: the HUD places itself. On KDE, add the KWin rule below so it stays above fullscreen Dota."}
             </p>
             <p className="text-dim">
-              If Alt+L or Alt+H do nothing while Dota has focus, bind these commands as desktop shortcuts instead (KDE: System
+              If the hotkeys do nothing while Dota has focus, bind these commands as desktop shortcuts instead (KDE: System
               Settings, Keyboard, Shortcuts, Add New, Command or Script):
             </p>
-            <Code>{`${info.exe} --toggle click    # Alt+L
-${info.exe} --toggle hud      # Alt+H`}</Code>
+            <Code>{`${info.exe} --toggle hud    # Alt+H, show / hide the HUD
+${info.exe} --coach         # Ctrl+Alt+C, coach tip on the HUD
+${info.exe} --quit          # quit LowRank`}</Code>
             <Fold title={info.hud_layer ? "Window rules (only needed without the overlay layer)" : "Window rules"}>
               <div className="space-y-2">
                 {COMPOSITOR_RULES.map((r) => (
@@ -326,6 +560,14 @@ ${info.exe} --toggle hud      # Alt+H`}</Code>
             </Fold>
           </>
         )}
+      </Section>
+
+      <Section title="Draft capture">
+        <Capture info={info} refresh={refresh} />
+      </Section>
+
+      <Section title="AI coach (optional)">
+        <CoachSettings info={info} hud={hud} refresh={refresh} />
       </Section>
 
       <Section title="Hero data">

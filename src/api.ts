@@ -55,6 +55,12 @@ export interface Spell {
   invoked: boolean;
 }
 
+export interface CoachTip {
+  summary: string;
+  items: string[];
+  watch: string;
+}
+
 export interface DraftView {
   view: "counter" | "blind" | "lane";
   allies: string[];
@@ -82,15 +88,41 @@ export interface HudState {
   stage: string;
   items: ItemPick[];
   status: string;
-  interactive: boolean;
   opacity: number;
+  coach: CoachTip | null;
+  coach_status: string;
+  coach_thinking: boolean;
 }
 
-export interface HudPlacement {
+export interface PanelSpot {
   right: boolean;
   x: number;
   y: number;
+}
+
+export interface HudPlacement extends PanelSpot {
   opacity: number;
+  items: PanelSpot;
+  invoker_bottom: number;
+}
+
+export type CaptureMethod = "auto" | "tool" | "portal";
+
+export interface CaptureTest {
+  backend: string;
+  width: number;
+  height: number;
+  heroes: number;
+  saved: string;
+  note: string;
+}
+
+export interface AiInfo {
+  enabled: boolean;
+  auto: boolean;
+  base_url: string;
+  model: string;
+  key: "saved" | "env" | "";
 }
 
 export interface SetupInfo {
@@ -114,8 +146,13 @@ export interface SetupInfo {
   tables_patch: string;
   timer_notes: string[];
   hud_layer: boolean;
+  tray: boolean;
   exe: string;
   hud: HudPlacement;
+  capture_method: CaptureMethod;
+  capture_backend: string;
+  capture_status: string;
+  ai: AiInfo;
 }
 
 export function useHud(): HudState | null {
