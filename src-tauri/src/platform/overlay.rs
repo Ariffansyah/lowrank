@@ -26,6 +26,10 @@ pub fn show_panel(w: &tauri::WebviewWindow, spot: Spot, namespace: &str) -> bool
             // A layer surface takes its widget's size, and the webview asks for none on first map.
             let (width, height) = gw.default_size();
             gw.set_size_request(width, height);
+            // set_ignore_cursor_events shapes the GdkWindow, which GTK overwrites with its own decoration
+            // shape on every resize and remap. GTK intersects a widget shape with that one, so it survives
+            // (unrealize clears it, hence here).
+            gw.input_shape_combine_region(Some(&gtk::cairo::Region::create()));
             place_panel(w, spot, true);
             gw.show_all();
             return true;

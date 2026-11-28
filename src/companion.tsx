@@ -222,7 +222,11 @@ function Capture({ info, refresh }: { info: SetupInfo; refresh: () => void }) {
   };
   const test = async () => {
     setBusy(true);
-    setResult(method === "portal" ? "Waiting for the screen-share dialog…" : "Capturing…");
+    setResult(
+      method === "portal"
+        ? "Approve the screen-share dialog, then switch to Dota. Capturing 5 seconds later…"
+        : "Switch to Dota now. Capturing in 5 seconds…",
+    );
     try {
       const t = await invoke<CaptureTest>("test_capture");
       setResult(`${t.backend}: ${t.width}x${t.height}, ${t.heroes}/10 heroes matched. ${t.note} Saved to ${t.saved}`);

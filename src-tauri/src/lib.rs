@@ -649,6 +649,8 @@ async fn test_capture(app: AppHandle) -> Result<CaptureTest, String> {
         st.capture_test.store(true, Ordering::SeqCst);
         // With the portal this waits for the screen-share dialog, then for its first frame.
         st.capturer.set_active(true);
+        // The shot is of whatever is on screen, so give the user time to switch to Dota (the UI says so).
+        std::thread::sleep(Duration::from_secs(5));
         let deadline = Instant::now() + Duration::from_secs(5);
         let frame = loop {
             match st.capturer.capture() {
@@ -665,7 +667,7 @@ async fn test_capture(app: AppHandle) -> Result<CaptureTest, String> {
         let note = if matcher.len() == 0 {
             "No hero portraits cached yet; run Sync now."
         } else if !in_draft {
-            "Not in a draft, so hero matches mean little."
+            "The screenshot works. Heroes are only read during hero pick, so 0 is expected now; test again in a draft."
         } else {
             ""
         };
