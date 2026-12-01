@@ -1,5 +1,20 @@
 {
   "patch": "7.42a",
+  "roles": {
+    "support_items": [
+      "item_boots", "item_arcane_boots", "item_tranquil_boots", "item_boots_of_bearing", "item_guardian_greaves",
+      "item_magic_wand", "item_wind_lace", "item_infused_raindrop", "item_urn_of_shadows", "item_spirit_vessel",
+      "item_solar_crest", "item_pavise", "item_glimmer_cape", "item_force_staff", "item_ghost", "item_aether_lens",
+      "item_cyclone", "item_wind_waker", "item_blink", "item_aghanims_shard", "item_ultimate_scepter", "item_lotus_orb",
+      "item_pipe", "item_mekansm", "item_holy_locket", "item_vladmir", "item_rod_of_atos", "item_gungir",
+      "item_sheepstick", "item_aeon_disk", "item_ethereal_blade", "item_veil_of_discord", "item_ancient_janggo",
+      "item_heavens_halberd", "item_meteor_hammer", "item_black_king_bar", "item_essence_distiller", "item_bloodslinger",
+      "item_ristuls_devotion", "item_caduceus", "item_crellas_crozier", "item_ward_sentry", "item_ward_dispenser",
+      "item_smoke_of_deceit", "item_dust", "item_blood_grenade"
+    ],
+    "support_only": ["item_ward_sentry", "item_ward_dispenser", "item_smoke_of_deceit", "item_dust", "item_blood_grenade"],
+    "core_only": ["item_quelling_blade"]
+  },
   "normal": {
     "timers": [
       { "label": "Bounty Rune", "first": 0, "every": 240 },

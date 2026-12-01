@@ -17,6 +17,9 @@ pub struct Settings {
     pub capture: CaptureMethod,
     #[serde(default)]
     pub ai: AiSettings,
+    /// The position you queue for (1-5); `None` lets the draft fill whatever your allies leave open.
+    #[serde(default)]
+    pub position: Option<u8>,
 }
 
 /// Where the HUD panels sit, in logical pixels, plus panel opacity. `right`/`x`/`y` place the
@@ -124,6 +127,7 @@ impl Settings {
             hud: HudPlacement::default(),
             capture: CaptureMethod::default(),
             ai: AiSettings::default(),
+            position: None,
         };
         s.save()?;
         Ok(s)

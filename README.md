@@ -41,8 +41,8 @@ In the LowRank window, click **Install gamestate_integration_lowrank.cfg** and r
 
 The HUD is three click-through panels; nothing on them takes clicks or keys:
 
-- **Left** (12 px from the left, 80 from the top): mode, clock, pull/stack/night strip, timers, pace, draft
-  and lane tips.
+- **Left** (12 px from the left, 80 from the top): mode, your position, clock, pull/stack/night strip, timers,
+  pace, hero picks and lane tips.
 - **Right** (y 300, over the shop): what to buy next with cost and time to afford it, counter items against
   the enemy draft, teammates' next core items, and the coach tip. During strategy time it lists starting items
   to buy before the horn.
@@ -57,6 +57,31 @@ LowRank sits in the system tray (on Plasma it may start under the hidden-icons a
 **Show / hide HUD**, **Ask coach**, **Quit LowRank**. Closing the LowRank window hides it to the tray; Quit
 there, the **Quit LowRank** button, or `lowrank --quit` closes the app and the HUD. Starting `lowrank` again
 reopens the window. Without a tray (no AppIndicator library), closing the window quits.
+
+## Hero picks and items by position
+
+Under **Your position** pick the role you queued for (1 Carry to 5 Hard support), or leave it on **Auto**: picks
+then cover the positions your allies' heroes leave open, and once you pick, your hero gets the position left for
+it. `src-tauri/data/positions.json` lists where each hero is played, most common first.
+
+Each suggested hero shows its position and an estimated change in win chance, the sum of four parts:
+
+- its win rate in your medal bracket and the two next to it (all public games until GSI has your account ID),
+- how it does against each enemy and next to each ally beyond what both heroes' own win rates predict, counted
+  over the newest ~500k All Pick and ~300k Turbo public games (OpenDota explorer, refreshed daily),
+- your own record on the hero (comfort pool),
+- minus 1 point per step away from the hero's usual position.
+
+Small samples are shrunk toward zero, so a counter needs a real record behind it to move a hero up. The line under
+each hero names the enemies it beats or is weak against and the ally it pairs well with. In Turbo the enemy draft
+is hidden, so only synergy, win rate and comfort count. After you pick, the panel switches to your lane matchups.
+
+**Buy next** follows the position too: supports only see support items after the horn (`roles` in `modes.json`),
+cores never see wards, smoke or dust. A component listed next to the item it builds into is folded into that
+item, and components you already carry come off its price. Items a patch removed (7.42: Javelin, Helm of the Overlord,
+Khanda) are dropped even though OpenDota still lists them and older pro games still buy them: on every new patch
+LowRank reads the last two years of Valve's patch notes, and an item whose latest entry is "Item removed from the
+game" is left out until a later patch mentions it again.
 
 ## Draft capture
 
@@ -116,5 +141,5 @@ cargo run --bin lowrank-sim -- crops screenshot.png --out crops
 
 `crops/slots.png` shows the boxes, and each crop lists the hero it matched. Adjust the slots (units of
 screen height, `x` measured from the screen centre) and drop the edited file into the config dir
-(`~/.config/gg.lowrank.app` or `%APPDATA%\gg.lowrank.app`). `modes.json` (timers, item pacing) and
-`counters.json` can be overridden the same way.
+(`~/.config/gg.lowrank.app` or `%APPDATA%\gg.lowrank.app`). `modes.json` (timers, item pacing, role item
+lists), `counters.json` and `positions.json` can be overridden the same way.

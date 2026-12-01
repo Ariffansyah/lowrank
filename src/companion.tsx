@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import {
+  POSITIONS,
   useHud,
   useNow,
   type CaptureMethod,
@@ -200,6 +201,34 @@ function GameMode({ hud }: { hud: HudState | null }) {
           : hud?.mode_source === "manual"
             ? `Forced to ${hud.mode} until you pick Auto.`
             : "Auto: the game has not reported a mode, so the HUD assumes normal. Pick Turbo here if you queue Turbo."}
+      </p>
+    </>
+  );
+}
+
+function Position({ hud }: { hud: HudState | null }) {
+  const set = hud?.position_set ? hud.position : null;
+  const choices: (number | null)[] = [null, 1, 2, 3, 4, 5];
+  return (
+    <>
+      <div className="flex flex-wrap gap-2">
+        {choices.map((p) => (
+          <button
+            key={p ?? "auto"}
+            onClick={() => invoke("set_position", { position: p })}
+            aria-pressed={set === p}
+            className={`rounded-md border px-3 py-1.5 text-sm ${
+              set === p ? "border-amber/70 text-amber" : "border-line bg-raised text-ink hover:border-amber/60"
+            }`}
+          >
+            {p === null ? "Auto" : `${p} ${POSITIONS[p]}`}
+          </button>
+        ))}
+      </div>
+      <p className="text-xs text-dim">
+        {set
+          ? `Hero picks and items are for position ${set} (${POSITIONS[set]}). Set it to the role you queued for.`
+          : "Auto: hero picks cover the positions your allies' heroes leave open; once you pick, items follow the position left for your hero. Choose a position when you queue for one role."}
       </p>
     </>
   );
@@ -521,6 +550,10 @@ export function Companion() {
         <GameMode hud={hud} />
       </Section>
 
+      <Section title="Your position">
+        <Position hud={hud} />
+      </Section>
+
       <Section title="HUD position and look">
         <Placement initial={info.hud} />
       </Section>
@@ -582,7 +615,7 @@ ${info.exe} --quit          # quit LowRank`}</Code>
           <dd>
             {info.heroes} / {info.portraits}
           </dd>
-          <dt className="text-dim">Matchup rows</dt>
+          <dt className="text-dim">Matchup and synergy rows</dt>
           <dd>{info.matchups}</dd>
           <dt className="text-dim">Last sync</dt>
           <dd>{info.synced_at ? new Date(info.synced_at * 1000).toLocaleString() : "never"}</dd>

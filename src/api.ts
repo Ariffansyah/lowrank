@@ -1,5 +1,6 @@
-import { invoke } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { appDataDir } from "@tauri-apps/api/path";
 import { useEffect, useState } from "react";
 
 export type Mode = "normal" | "turbo";
@@ -14,11 +15,20 @@ export interface Timer {
 export interface Suggestion {
   name: string;
   dname: string;
+  pos: number | null;
+  /** Estimated change in win chance, the sum of meta, counter, synergy and comfort. */
   score: number;
-  tags: string[];
+  meta: number;
+  counter: number;
+  synergy: number;
+  comfort: number;
+  /** Enemies it does notably well (+) or badly (-) against, best first. */
+  vs: [string, number][];
+  with: [string, number][];
 }
 
 export interface LaneTip {
+  name: string;
   dname: string;
   edge: number | null;
   tips: string[];
@@ -45,6 +55,7 @@ export interface Pace {
 
 export interface TeamItems {
   dname: string;
+  pos: number | null;
   items: string[];
 }
 
@@ -61,10 +72,18 @@ export interface CoachTip {
   watch: string;
 }
 
+export interface DraftHero {
+  name: string;
+  dname: string;
+  pos: number | null;
+}
+
 export interface DraftView {
   view: "counter" | "blind" | "lane";
-  allies: string[];
-  enemies: string[];
+  allies: DraftHero[];
+  enemies: DraftHero[];
+  /** Positions the picks are for. */
+  open: number[];
   picks: Suggestion[];
   lane: LaneTip[];
 }
@@ -76,6 +95,8 @@ export interface HudState {
   game_state: string;
   clock: number;
   hero: string | null;
+  position: number | null;
+  position_set: boolean;
   gold: number;
   gpm: number;
   timers: Timer[];
@@ -181,4 +202,19 @@ export const fmtClock = (s: number) => {
   return `${s < 0 ? "-" : ""}${Math.floor(a / 60)}:${String(a % 60).padStart(2, "0")}`;
 };
 
-export const fmtEdge = (e: number) => `${e >= 0 ? "+" : ""}${(e * 100).toFixed(1)}`;
+
+export const POSITIONS = ["", "Carry", "Mid", "Offlane", "Soft support", "Hard support"];
+
+export const fmtPct = (e: number) => `${e >= 0 ? "+" : "−"}${Math.abs(e * 100).toFixed(1)}%`;
+
+/** Builds URLs for the portraits and item icons synced into the app data dir; null until the dir is known. */
+export function useImages(): ((kind: "portraits" | "items", name: string) => string) | null {
+  const [dir, setDir] = useState<string | null>(null);
+  useEffect(() => {
+    appDataDir().then(setDir);
+  }, []);
+  if (dir === null) return null;
+  // Windows paths need their own separator to match the asset protocol scope.
+  const sep = dir.includes("\\") ? "\\" : "/";
+  return (kind, name) => convertFileSrc(`${dir}${sep}${kind}${sep}${name}.png`);
+}

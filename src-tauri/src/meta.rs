@@ -1,7 +1,7 @@
 use crate::gsi::GameState;
-use crate::mode::{Mode, Profile};
+use crate::mode::{Mode, Profile, Roles};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 #[derive(Default, Clone)]
 pub struct Hero {
@@ -9,10 +9,13 @@ pub struct Hero {
     pub name: String,
     pub dname: String,
     pub roles: Vec<String>,
+    /// Picks and wins in your rank bracket (all public games when the rank is unknown).
     pub pub_picks: i64,
     pub pub_wins: i64,
     pub turbo_picks: i64,
     pub turbo_wins: i64,
+    /// Positions 1-5 the hero is played at, most common first; empty when unknown.
+    pub positions: Vec<u8>,
 }
 
 #[derive(Default, Clone)]
@@ -21,6 +24,7 @@ pub struct Item {
     pub cost: i64,
     /// Built from components (as opposed to a component or basic item).
     pub assembled: bool,
+    pub components: Vec<String>,
 }
 
 /// In-memory snapshot of the SQLite tables the HUD reads on every GSI tick.
@@ -28,8 +32,12 @@ pub struct Item {
 pub struct Meta {
     pub heroes: HashMap<i64, Hero>,
     pub by_name: HashMap<String, i64>,
-    /// (hero, opponent) -> (games, wins)
-    pub matchups: HashMap<(i64, i64), (i64, i64)>,
+    /// (mode, hero, enemy) -> (games, wins) in recent public matches
+    pub vs: HashMap<(Mode, i64, i64), (i64, i64)>,
+    /// (mode, hero, ally) -> (games, wins) in the same matches
+    pub with: HashMap<(Mode, i64, i64), (i64, i64)>,
+    /// (mode, hero) -> (games, wins) in the same matches; the baseline `vs` and `with` are measured against
+    pub base: HashMap<(Mode, i64), (i64, i64)>,
     pub pool: HashMap<i64, (i64, i64)>,
     pub items: HashMap<String, Item>,
     /// (hero, OpenDota stage key) -> item names, most popular first
@@ -50,97 +58,175 @@ pub struct CounterTag {
     pub tip: String,
 }
 
-// OpenDota matchup samples are small (median ~40 games), so shrink hard toward 50%.
-const PRIOR_GAMES: f64 = 100.0;
+// Measured on 7.42 public matches, true effects spread about 1.1% per matchup and 0.8% per ally pair,
+// so a pair needs this many games before its own record outweighs "no effect".
+const PRIOR_VS: f64 = 2000.0;
+const PRIOR_WITH: f64 = 4000.0;
+const PRIOR_BASE: f64 = 300.0;
 
 /// Win rate minus 50%, shrunk toward zero when the sample is small.
 fn edge(wins: i64, games: i64) -> f64 {
-    (wins as f64 + PRIOR_GAMES / 2.0) / (games as f64 + PRIOR_GAMES) - 0.5
+    (wins as f64 + PRIOR_BASE / 2.0) / (games as f64 + PRIOR_BASE) - 0.5
 }
 
-const ROLE_GAPS: [&str; 5] = ["Carry", "Support", "Initiator", "Disabler", "Durable"];
+/// Wins above what `expected` predicts, per game, shrunk toward zero by `prior` games.
+fn excess((games, wins): (i64, i64), expected: f64, prior: f64) -> f64 {
+    (wins as f64 - games as f64 * expected) / (games as f64 + prior)
+}
+
+impl Meta {
+    fn sample_wr(&self, mode: Mode, h: i64) -> f64 {
+        self.base.get(&(mode, h)).map_or(0.5, |&(g, w)| 0.5 + edge(w, g))
+    }
+
+    /// How much better `h` does against `enemy` than both heroes' own win rates predict.
+    pub fn matchup(&self, mode: Mode, h: i64, enemy: i64) -> Option<f64> {
+        let expected = self.sample_wr(mode, h) - self.sample_wr(mode, enemy) + 0.5;
+        self.vs.get(&(mode, h, enemy)).map(|&p| excess(p, expected, PRIOR_VS))
+    }
+
+    /// How much better `h` does next to `ally` than both heroes' own win rates predict.
+    pub fn synergy(&self, mode: Mode, h: i64, ally: i64) -> Option<f64> {
+        let expected = self.sample_wr(mode, h) + self.sample_wr(mode, ally) - 0.5;
+        self.with.get(&(mode, h, ally)).map(|&p| excess(p, expected, PRIOR_WITH))
+    }
+}
+
+/// Positions for a team, in order. `fixed` positions (yours, when set) are kept; everyone else gets the
+/// spot closest to where their hero is usually played, without two heroes sharing one. At most 5 heroes.
+pub fn assign_positions(meta: &Meta, team: &[(i64, Option<u8>)]) -> Vec<u8> {
+    let costs: Vec<[u32; 5]> = team
+        .iter()
+        .take(5)
+        .map(|&(h, fixed)| {
+            std::array::from_fn(|i| {
+                let p = i as u8 + 1;
+                let usual = meta.heroes.get(&h).map(|x| x.positions.as_slice()).unwrap_or_default();
+                match fixed {
+                    Some(f) => if f == p { 0 } else { 100 },
+                    None if usual.is_empty() => 3,
+                    None => usual.iter().position(|&u| u == p).map_or(10, |r| r as u32),
+                }
+            })
+        })
+        .collect();
+    fn best(costs: &[[u32; 5]], used: u8) -> (u32, Vec<u8>) {
+        let Some((first, rest)) = costs.split_first() else { return (0, vec![]) };
+        (0..5u8)
+            .filter(|p| used & (1 << p) == 0)
+            .map(|p| {
+                let (c, mut ps) = best(rest, used | 1 << p);
+                ps.insert(0, p + 1);
+                (c.saturating_add(first[p as usize]), ps)
+            })
+            .min_by_key(|x| x.0)
+            .unwrap_or((u32::MAX, vec![]))
+    }
+    best(&costs, 0).1
+}
 
 #[derive(Serialize, Clone, Debug)]
 pub struct Suggestion {
     pub name: String,
     pub dname: String,
+    /// The open position this hero would play.
+    pub pos: Option<u8>,
+    /// Estimated change in win chance (0.03 = +3 points): the sum of the four parts below.
     pub score: f64,
-    pub tags: Vec<&'static str>,
+    pub meta: f64,
+    pub counter: f64,
+    pub synergy: f64,
+    pub comfort: f64,
+    /// Enemies it does notably well (+) or badly (-) against, best first.
+    pub vs: Vec<(String, f64)>,
+    /// Allies it pairs notably well with.
+    pub with: Vec<(String, f64)>,
 }
 
-/// Score(h) = sum Advantage(h, enemy) + role-gap synergy with allies + mode meta win rate + comfort.
-/// `blind` is Turbo hero selection: enemies are hidden, so meta and self-sufficiency weigh more.
-pub fn suggest(meta: &Meta, allies: &[i64], enemies: &[i64], mode: Mode, blind: bool) -> Vec<Suggestion> {
-    let covered: HashSet<&str> = allies
-        .iter()
-        .filter_map(|a| meta.heroes.get(a))
-        .flat_map(|h| h.roles.iter().map(String::as_str))
-        .collect();
+// Smaller matchup or synergy effects are left out of the reasons shown with a pick.
+const NOTABLE: f64 = 0.004;
+// Per-position win rates are not public, so a hero's less common position costs a flat penalty per step.
+const OFF_ROLE: f64 = 0.01;
+
+/// Score(h) = bracket win rate + matchups against enemies + synergy with allies + comfort, all as
+/// win-chance edges, for heroes that play one of the `open` positions (any position when empty).
+/// Turbo hides enemy picks, so callers pass no enemies there.
+pub fn suggest(meta: &Meta, allies: &[i64], enemies: &[i64], mode: Mode, open: &[u8]) -> Vec<Suggestion> {
+    let named = |others: &[i64], f: &dyn Fn(i64) -> Option<f64>| -> Vec<(String, f64)> {
+        others.iter().filter_map(|o| Some((meta.heroes.get(o)?.dname.clone(), f(*o)?))).collect()
+    };
     let mut out: Vec<Suggestion> = meta
         .heroes
         .values()
         .filter(|h| !allies.contains(&h.id) && !enemies.contains(&h.id))
-        .map(|h| {
-            let mut tags = vec![];
-            let counter: f64 =
-                enemies.iter().filter_map(|e| meta.matchups.get(&(h.id, *e))).map(|&(g, w)| edge(w, g)).sum();
-            if counter > 0.03 {
-                tags.push("counter");
-            }
-            let fills = if allies.is_empty() {
-                0
-            } else {
-                ROLE_GAPS.iter().filter(|r| !covered.contains(**r) && h.roles.iter().any(|x| x == *r)).count()
+        .filter_map(|h| {
+            let (pos, off_role) = match h.positions.iter().position(|p| open.is_empty() || open.contains(p)) {
+                Some(i) => (Some(h.positions[i]), i),
+                None if h.positions.is_empty() => (None, 0),
+                None => return None,
             };
-            if fills > 0 {
-                tags.push("synergy");
-            }
+            let mut vs = named(enemies, &|e| meta.matchup(mode, h.id, e));
+            let mut with = named(allies, &|a| meta.synergy(mode, h.id, a));
+            let counter: f64 = vs.iter().map(|x| x.1).sum();
+            let synergy: f64 = with.iter().map(|x| x.1).sum();
             let meta_edge = match mode {
                 Mode::Turbo => edge(h.turbo_wins, h.turbo_picks),
                 Mode::Normal => edge(h.pub_wins, h.pub_picks),
             };
-            if meta_edge > 0.02 {
-                tags.push("meta");
-            }
             let comfort = meta.pool.get(&h.id).map_or(0.0, |&(g, w)| {
                 let weight = g.min(40) as f64 / 40.0;
                 weight * (0.03 + 0.1 * (w as f64 / g.max(1) as f64 - 0.5))
             });
-            if meta.pool.get(&h.id).is_some_and(|&(g, _)| g >= 5) {
-                tags.push("comfort");
-            }
-            let self_sufficient = blind && h.roles.iter().any(|r| r == "Durable" || r == "Escape");
-            if self_sufficient {
-                tags.push("self-sufficient");
-            }
-            let score = counter
-                + 0.01 * fills as f64
-                + meta_edge * if blind { 1.0 } else { 0.5 }
-                + comfort
-                + if self_sufficient { 0.01 } else { 0.0 };
-            Suggestion { name: h.name.clone(), dname: h.dname.clone(), score, tags }
+            vs.retain(|x| x.1.abs() >= NOTABLE);
+            vs.sort_by(|a, b| b.1.total_cmp(&a.1));
+            with.retain(|x| x.1 >= NOTABLE);
+            with.sort_by(|a, b| b.1.total_cmp(&a.1));
+            Some(Suggestion {
+                name: h.name.clone(),
+                dname: h.dname.clone(),
+                pos,
+                score: meta_edge + counter + synergy + comfort - OFF_ROLE * off_role as f64,
+                meta: meta_edge,
+                counter,
+                synergy,
+                comfort,
+                vs,
+                with,
+            })
         })
         .collect();
     out.sort_by(|a, b| b.score.total_cmp(&a.score));
-    out.truncate(8);
-    out
+    // With several positions open, each gets its share of the list before the best of the rest fill it.
+    let share = 6 / open.len().clamp(1, 6);
+    let mut seen: HashMap<Option<u8>, usize> = HashMap::new();
+    let (mut top, rest): (Vec<Suggestion>, Vec<Suggestion>) = out.into_iter().partition(|s| {
+        let n = seen.entry(s.pos).or_default();
+        *n += 1;
+        *n <= share
+    });
+    top.truncate(6);
+    top.extend(rest.into_iter().take(6 - top.len()));
+    top.sort_by(|a, b| b.score.total_cmp(&a.score));
+    top
 }
 
 #[derive(Serialize, Clone, Debug)]
 pub struct LaneTip {
+    pub name: String,
     pub dname: String,
     /// My hero's win-rate edge against this enemy, when known.
     pub edge: Option<f64>,
     pub tips: Vec<String>,
 }
 
-pub fn lane_tips(meta: &Meta, counters: &Counters, me: Option<i64>, enemies: &[i64]) -> Vec<LaneTip> {
+pub fn lane_tips(meta: &Meta, counters: &Counters, mode: Mode, me: Option<i64>, enemies: &[i64]) -> Vec<LaneTip> {
     enemies
         .iter()
         .filter_map(|e| meta.heroes.get(e))
         .map(|h| LaneTip {
+            name: h.name.clone(),
             dname: h.dname.clone(),
-            edge: me.and_then(|m| meta.matchups.get(&(m, h.id))).map(|&(g, w)| edge(w, g)),
+            edge: me.and_then(|m| meta.matchup(mode, m, h.id)),
             tips: counters
                 .heroes
                 .get(&h.name)
@@ -164,7 +250,9 @@ pub fn counter_items(meta: &Meta, counters: &Counters, enemies: &[i64]) -> Vec<C
     let mut out: Vec<CounterItem> = vec![];
     for h in enemies.iter().filter_map(|e| meta.heroes.get(e)) {
         let tags = counters.heroes.get(&h.name).into_iter().flatten();
-        for item in tags.filter_map(|t| counters.tags.get(t)).flat_map(|t| &t.items) {
+        // Skip counter items a patch removed (once item data exists to tell).
+        let current = |i: &&String| meta.items.is_empty() || meta.items.contains_key(*i);
+        for item in tags.filter_map(|t| counters.tags.get(t)).flat_map(|t| &t.items).filter(current) {
             match out.iter_mut().find(|c| &c.name == item) {
                 Some(c) if !c.vs.contains(&h.dname) => c.vs.push(h.dname.clone()),
                 Some(_) => {}
@@ -192,7 +280,9 @@ pub struct ItemPick {
 
 pub const SHARD: &str = "item_aghanims_shard";
 
-pub fn item_plan(meta: &Meta, p: &Profile, hero: i64, gs: &GameState) -> (String, Vec<ItemPick>) {
+/// What to buy next at the current stage. `pos` (1-5), when known, keeps support items away from cores
+/// and core items away from supports.
+pub fn item_plan(meta: &Meta, p: &Profile, roles: &Roles, pos: Option<u8>, hero: i64, gs: &GameState) -> (String, Vec<ItemPick>) {
     // GSI holds the clock at 0 through strategy time, which is still the starting-items stage.
     let starting = gs.clock <= 0;
     let stage = if starting { p.stages.first() } else { p.stages.iter().find(|s| gs.clock < s.until) };
@@ -203,21 +293,38 @@ pub fn item_plan(meta: &Meta, p: &Profile, hero: i64, gs: &GameState) -> (String
     let filler = |n: &String, i: &Item| {
         !starting && (p.skip_items.contains(n) || (!p.boost_items.contains(n) && !i.assembled && i.cost < p.core_min_cost))
     };
-    let shard = SHARD.to_string();
+    let off_role = |n: &String| match pos {
+        Some(4 | 5) => roles.core_only.contains(n) || (!starting && !roles.support_items.contains(n)),
+        Some(_) => roles.support_only.contains(n),
+        None => false,
+    };
+    let listed: Vec<&String> =
+        stage.keys.iter().flat_map(|k| meta.builds.get(&(hero, k.clone())).into_iter().flatten()).collect();
+    // Components are bought on the way to a finished item listed beside them, so only that item shows.
+    let part_of_listed = |n: &String| listed.iter().any(|m| meta.items.get(*m).is_some_and(|i| i.components.contains(n)));
     let has_boots = gs.items.iter().any(|i| p.boost_items.contains(i));
-    let mut names: Vec<&String> = vec![];
-    for key in &stage.keys {
-        for n in meta.builds.get(&(hero, key.clone())).into_iter().flatten() {
+    let pick = |by_role: bool| {
+        let mut names: Vec<&String> = vec![];
+        for &n in &listed {
             let skip = names.contains(&n)
                 || gs.items.contains(n)
                 || (has_boots && p.boost_items.contains(n))
+                || part_of_listed(n)
+                || (by_role && off_role(n))
                 || meta.items.get(n).is_none_or(|i| i.cost == 0 || filler(n, i));
             if !skip {
                 names.push(n);
             }
         }
+        names
+    };
+    // A hero rarely played in this role may have no matching items; its usual build beats an empty list.
+    let mut names = pick(true);
+    if names.is_empty() {
+        names = pick(false);
     }
     names.sort_by_key(|n| !p.boost_items.contains(*n));
+    let shard = SHARD.to_string();
     if p.shard_priority && gs.clock >= p.shard_at && !gs.has_shard && meta.items.contains_key(SHARD) {
         names.retain(|n| *n != SHARD);
         names.insert(0, &shard);
@@ -226,7 +333,10 @@ pub fn item_plan(meta: &Meta, p: &Profile, hero: i64, gs: &GameState) -> (String
         .into_iter()
         .take(6)
         .map(|n| {
-            let cost = meta.items[n].cost;
+            let i = &meta.items[n];
+            // Components already carried count toward the finished item.
+            let owned: i64 = i.components.iter().filter(|c| gs.items.contains(c)).filter_map(|c| meta.items.get(c)).map(|c| c.cost).sum();
+            let cost = (i.cost - owned).max(0);
             let eta = if gs.gold >= cost {
                 Some(0)
             } else {
@@ -269,25 +379,26 @@ pub fn pace(meta: &Meta, hero: i64, gs: &GameState) -> Vec<Pace> {
 #[derive(Serialize, Clone, Debug)]
 pub struct TeamItems {
     pub dname: String,
+    pub pos: Option<u8>,
     pub items: Vec<String>,
 }
 
 // Teammates only need the headline items, never components, whatever the mode.
 const TEAM_CORE_MIN_COST: i64 = 2000;
 
-/// Next core items for each teammate. GSI only exposes your own gold and inventory, so these are
-/// the popular picks for their hero at the current stage, not a read of what they own.
-pub fn team_items(meta: &Meta, p: &Profile, allies: &[i64], clock: i64) -> Vec<TeamItems> {
+/// Next core items for each teammate (hero, position). GSI only exposes your own gold and inventory, so
+/// these are the popular picks for their hero at the current stage, not a read of what they own.
+pub fn team_items(meta: &Meta, p: &Profile, roles: &Roles, team: &[(i64, Option<u8>)], clock: i64) -> Vec<TeamItems> {
     // has_shard keeps the Turbo shard push, a personal timing call, out of teammates' lists.
     // Starting items are cheap filler, so teammates' lists begin at the first laning stage.
     let gs = GameState { clock: clock.max(1), has_shard: true, ..Default::default() };
     let p = Profile { core_min_cost: p.core_min_cost.max(TEAM_CORE_MIN_COST), ..p.clone() };
-    allies
-        .iter()
-        .filter_map(|a| meta.heroes.get(a))
-        .map(|h| TeamItems {
+    team.iter()
+        .filter_map(|&(a, pos)| Some((meta.heroes.get(&a)?, pos)))
+        .map(|(h, pos)| TeamItems {
             dname: h.dname.clone(),
-            items: item_plan(meta, &p, h.id, &gs).1.into_iter().take(3).map(|i| i.dname).collect(),
+            pos,
+            items: item_plan(meta, &p, roles, pos, h.id, &gs).1.into_iter().take(3).map(|i| i.dname).collect(),
         })
         .filter(|t| !t.items.is_empty())
         .collect()
@@ -298,33 +409,35 @@ mod tests {
     use super::*;
     use crate::mode::Profiles;
 
-    fn hero(id: i64, name: &str, roles: &[&str]) -> Hero {
+    fn hero(id: i64, name: &str, positions: &[u8]) -> Hero {
         Hero {
             id,
             name: format!("npc_dota_hero_{name}"),
             dname: name.into(),
-            roles: roles.iter().map(|r| r.to_string()).collect(),
             pub_picks: 1000,
             pub_wins: 500,
             turbo_picks: 1000,
             turbo_wins: 500,
+            positions: positions.to_vec(),
+            ..Default::default()
         }
+    }
+
+    fn item(dname: &str, cost: i64, components: &[&str]) -> Item {
+        let components: Vec<String> = components.iter().map(|c| c.to_string()).collect();
+        Item { dname: dname.into(), cost, assembled: !components.is_empty(), components }
     }
 
     fn meta() -> Meta {
         let mut m = Meta::default();
-        for h in [
-            hero(1, "a", &["Carry"]),
-            hero(2, "b", &["Support"]),
-            hero(3, "c", &["Initiator", "Durable"]),
-            hero(4, "d", &["Carry"]),
-            hero(5, "e", &["Nuker"]),
-        ] {
+        for h in [hero(1, "a", &[1]), hero(2, "b", &[5, 4]), hero(3, "c", &[3]), hero(4, "d", &[1, 2]), hero(5, "e", &[2])] {
             m.by_name.insert(h.name.clone(), h.id);
+            m.base.insert((Mode::Normal, h.id), (10_000, 5_000));
             m.heroes.insert(h.id, h);
         }
-        m.matchups.insert((4, 5), (1000, 600));
-        m.matchups.insert((2, 5), (1000, 420));
+        m.vs.insert((Mode::Normal, 4, 5), (3000, 1800));
+        m.vs.insert((Mode::Normal, 2, 5), (3000, 1260));
+        m.with.insert((Mode::Normal, 3, 1), (4000, 2400));
         m.heroes.get_mut(&2).unwrap().turbo_wins = 600;
         for (n, cost, assembled) in [
             ("item_boots", 500, false),
@@ -334,7 +447,7 @@ mod tests {
             ("item_blink", 2250, false),
             (SHARD, 1400, false),
         ] {
-            m.items.insert(n.into(), Item { dname: n.into(), cost, assembled });
+            m.items.insert(n.into(), Item { dname: n.into(), cost, assembled, components: vec![] });
         }
         let early = ["item_bracer", "item_broadsword", "item_boots", "item_blink"].map(String::from).to_vec();
         m.builds.insert((1, "early_game_items".into()), early);
@@ -345,19 +458,86 @@ mod tests {
     #[test]
     fn counterpick_ranks_matchup_winner_first() {
         let m = meta();
-        let s = suggest(&m, &[1], &[5], Mode::Normal, false);
+        let s = suggest(&m, &[1], &[5], Mode::Normal, &[]);
         assert_eq!(s[0].dname, "d");
-        assert!(s[0].tags.contains(&"counter"));
+        assert!(s[0].counter > 0.05 && s[0].vs[0].0 == "e");
         assert!(s.iter().all(|x| x.dname != "a" && x.dname != "e"));
+        let b = s.iter().find(|x| x.dname == "b").unwrap();
+        assert!(b.counter < 0.0 && b.vs[0].1 < 0.0);
+        let c = s.iter().find(|x| x.dname == "c").unwrap();
+        assert!(c.synergy > 0.0 && c.with[0].0 == "a");
         assert!(s.iter().position(|x| x.dname == "b") > s.iter().position(|x| x.dname == "c"));
+    }
+
+    #[test]
+    fn picks_only_heroes_for_the_open_positions() {
+        let m = meta();
+        let names = |open: &[u8]| -> Vec<(String, Option<u8>)> {
+            suggest(&m, &[], &[], Mode::Normal, open).into_iter().map(|s| (s.dname, s.pos)).collect()
+        };
+        assert_eq!(names(&[5]), [("b".to_string(), Some(5))]);
+        let mid = names(&[2]);
+        assert_eq!(mid.len(), 2);
+        // d plays mid as its second position, so e's main position ranks first.
+        assert_eq!(mid[0], ("e".to_string(), Some(2)));
+    }
+
+    #[test]
+    fn every_open_position_gets_picks() {
+        let mut m = meta();
+        for id in 6..12 {
+            m.heroes.insert(id, Hero { pub_wins: 600, ..hero(id, &format!("carry{id}"), &[1]) });
+        }
+        let s = suggest(&m, &[], &[], Mode::Normal, &[1, 2]);
+        assert_eq!(s.len(), 6);
+        assert!(s.iter().any(|x| x.dname == "e"));
+        assert!(s.windows(2).all(|w| w[0].score >= w[1].score));
+        assert!(suggest(&m, &[], &[], Mode::Normal, &[1]).iter().all(|x| x.pos == Some(1)));
     }
 
     #[test]
     fn turbo_blind_uses_meta_not_enemies() {
         let m = meta();
-        let s = suggest(&m, &[], &[], Mode::Turbo, true);
+        let s = suggest(&m, &[], &[], Mode::Turbo, &[]);
         assert_eq!(s[0].dname, "b");
-        assert!(s.iter().find(|x| x.dname == "c").unwrap().tags.contains(&"self-sufficient"));
+        assert!(s[0].meta > 0.05 && s[0].vs.is_empty());
+    }
+
+    #[test]
+    fn positions_avoid_clashes_and_keep_fixed_ones() {
+        let m = meta();
+        assert_eq!(assign_positions(&m, &[(1, None), (4, None)]), [1, 2]);
+        assert_eq!(assign_positions(&m, &[(4, Some(3)), (1, None), (5, None)]), [3, 1, 2]);
+        // You, not picked yet, play mid: d takes its other spot and nobody else gets 2.
+        let p = assign_positions(&m, &[(0, Some(2)), (4, None), (5, None)]);
+        assert_eq!(&p[..2], [2, 1]);
+        assert!(p[2] != 2 && p[2] != 1);
+        assert_eq!(assign_positions(&m, &[(1, None); 7]).len(), 5);
+    }
+
+    #[test]
+    fn items_follow_the_role_and_fold_components() {
+        let mut m = meta();
+        m.items.insert("item_chainmail".into(), item("Chainmail", 550, &[]));
+        m.items.insert("item_phase_boots".into(), item("Phase Boots", 1500, &["item_boots", "item_chainmail"]));
+        m.items.insert("item_glimmer_cape".into(), item("Glimmer Cape", 2150, &[]));
+        m.items.insert("item_dust".into(), item("Dust", 80, &[]));
+        let early = ["item_boots", "item_chainmail", "item_phase_boots", "item_glimmer_cape", "item_dust"];
+        m.builds.insert((1, "early_game_items".into()), early.map(String::from).to_vec());
+        let p: Profiles = serde_json::from_str(include_str!("../data/modes.json")).unwrap();
+        let gs = GameState { clock: 300, gold: 1000, items: vec!["item_chainmail".into()], ..Default::default() };
+        let plan = |pos| item_plan(&m, &p.normal, &p.roles, pos, 1, &gs).1;
+        let names = |pos| plan(pos).into_iter().map(|i| i.name).collect::<Vec<_>>();
+        assert_eq!(names(Some(1)), ["item_phase_boots", "item_glimmer_cape"]);
+        assert_eq!(names(Some(5)), ["item_glimmer_cape", "item_dust"]);
+        assert_eq!(names(None), ["item_phase_boots", "item_glimmer_cape", "item_dust"]);
+        let phase = &plan(Some(1))[0];
+        assert_eq!((phase.cost, phase.eta), (950, Some(0)));
+        // Nothing in the build suits the role: fall back to the hero's usual items.
+        m.builds.insert((1, "early_game_items".into()), vec!["item_chainmail".into(), "item_broadsword".into()]);
+        let gs = GameState { items: vec![], ..gs };
+        let names: Vec<String> = item_plan(&m, &p.normal, &p.roles, Some(5), 1, &gs).1.into_iter().map(|i| i.name).collect();
+        assert_eq!(names, ["item_chainmail", "item_broadsword"]);
     }
 
     #[test]
@@ -365,7 +545,7 @@ mod tests {
         let m = meta();
         let p: Profiles = serde_json::from_str(include_str!("../data/modes.json")).unwrap();
         let mut gs = GameState { clock: 300, gold: 600, gpm: 600, ..Default::default() };
-        let (stage, picks) = item_plan(&m, &p.turbo, 1, &gs);
+        let (stage, picks) = item_plan(&m, &p.turbo, &p.roles, None, 1, &gs);
         let names: Vec<&str> = picks.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(stage, "Boots + Core");
         assert_eq!(names, ["item_boots", "item_power_treads", "item_blink"]);
@@ -373,10 +553,10 @@ mod tests {
 
         gs.clock = 460;
         gs.items = vec!["item_power_treads".into()];
-        let names: Vec<String> = item_plan(&m, &p.turbo, 1, &gs).1.into_iter().map(|p| p.name).collect();
+        let names: Vec<String> = item_plan(&m, &p.turbo, &p.roles, None, 1, &gs).1.into_iter().map(|p| p.name).collect();
         assert_eq!(names, [SHARD, "item_blink"]);
 
-        let (_, normal) = item_plan(&m, &p.normal, 1, &GameState { clock: 300, ..Default::default() });
+        let (_, normal) = item_plan(&m, &p.normal, &p.roles, None, 1, &GameState { clock: 300, ..Default::default() });
         assert!(normal.iter().any(|p| p.name == "item_bracer"));
         assert!(normal.iter().any(|p| p.name == "item_broadsword"));
     }
@@ -384,16 +564,16 @@ mod tests {
     #[test]
     fn strategy_time_shows_starting_items() {
         let mut m = meta();
-        m.items.insert("item_tango".into(), Item { dname: "Tango".into(), cost: 90, assembled: false });
+        m.items.insert("item_tango".into(), item("Tango", 90, &[]));
         m.builds.insert((1, "start_game_items".into()), vec!["item_tango".into(), "item_blink".into()]);
         let p: Profiles = serde_json::from_str(include_str!("../data/modes.json")).unwrap();
         let gs = GameState { clock: 0, gold: 600, ..Default::default() };
         for profile in [&p.normal, &p.turbo] {
-            let (stage, picks) = item_plan(&m, profile, 1, &gs);
+            let (stage, picks) = item_plan(&m, profile, &p.roles, None, 1, &gs);
             let got: Vec<(&str, Option<i64>)> = picks.iter().map(|i| (i.name.as_str(), i.eta)).collect();
             assert_eq!((stage.as_str(), got), ("Starting", vec![("item_tango", Some(0)), ("item_blink", None)]));
         }
-        assert_eq!(item_plan(&m, &p.normal, 1, &GameState { clock: 300, ..gs }).0, "Early Laning");
+        assert_eq!(item_plan(&m, &p.normal, &p.roles, None, 1, &GameState { clock: 300, ..gs }).0, "Early Laning");
     }
 
     #[test]
@@ -413,10 +593,10 @@ mod tests {
     fn team_items_skip_unknown_heroes_and_shard() {
         let m = meta();
         let p: Profiles = serde_json::from_str(include_str!("../data/modes.json")).unwrap();
-        let team = team_items(&m, &p.turbo, &[1, 2, 99], 460);
+        let team = team_items(&m, &p.turbo, &p.roles, &[(1, Some(1)), (2, Some(5)), (99, None)], 460);
         assert_eq!(team.len(), 1);
         assert_eq!(team[0].dname, "a");
         assert_eq!(team[0].items, ["item_boots", "item_power_treads", "item_blink"]);
-        assert_eq!(team_items(&m, &p.normal, &[1], -60)[0].items, ["item_bracer", "item_blink"]);
+        assert_eq!(team_items(&m, &p.normal, &p.roles, &[(1, None)], -60)[0].items, ["item_bracer", "item_blink"]);
     }
 }

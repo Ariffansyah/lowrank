@@ -33,6 +33,8 @@ struct App {
     profiles: Profiles,
     layout: Layout,
     counters: Counters,
+    /// Hero short name (without `npc_dota_hero_`) -> positions, most common first.
+    positions: HashMap<String, Vec<u8>>,
     capturer: Box<dyn ScreenCapturer>,
     mock_draft: Option<PathBuf>,
     syncing: AtomicBool,
@@ -75,10 +77,19 @@ fn now_ms() -> u64 {
 }
 
 #[derive(Serialize, Clone)]
+struct DraftHero {
+    name: String,
+    dname: String,
+    pos: Option<u8>,
+}
+
+#[derive(Serialize, Clone)]
 struct DraftView {
     view: &'static str,
-    allies: Vec<String>,
-    enemies: Vec<String>,
+    allies: Vec<DraftHero>,
+    enemies: Vec<DraftHero>,
+    /// Positions the picks are for.
+    open: Vec<u8>,
     picks: Vec<Suggestion>,
     lane: Vec<LaneTip>,
 }
@@ -94,6 +105,9 @@ struct Hud {
     game_state: String,
     clock: i64,
     hero: Option<String>,
+    /// Your position: the one you set, else the one left for your hero.
+    position: Option<u8>,
+    position_set: bool,
     gold: i64,
     gpm: i64,
     timers: Vec<Timer>,
@@ -117,7 +131,10 @@ struct Hud {
 }
 
 fn hud(app: &App) -> Hud {
-    let opacity = app.settings.lock().unwrap().hud.opacity;
+    let (opacity, position) = {
+        let s = app.settings.lock().unwrap();
+        (s.hud.opacity, s.position)
+    };
     let live = app.live.lock().unwrap();
     let meta = app.meta.read().unwrap();
     let gs = &live.gs;
@@ -133,33 +150,57 @@ fn hud(app: &App) -> Hud {
         live.slots.get(r).into_iter().flatten().flatten().filter_map(|n| meta.by_name.get(n).copied()).collect()
     };
     let me = gs.hero.as_ref().and_then(|h| meta.by_name.get(h).copied());
-    let mut allies = ids(ally_range);
-    allies.extend(me.filter(|m| !allies.contains(m)));
+    let teammates: Vec<i64> = ids(ally_range).into_iter().filter(|a| Some(*a) != me).collect();
     let enemies = ids(enemy_range);
+    // You go first so a set position is never taken; before you pick, hero 0 just holds that spot.
+    let mine = me.is_some() || position.is_some();
+    let mut team: Vec<(i64, Option<u8>)> = teammates.iter().map(|&a| (a, None)).collect();
+    if mine {
+        team.insert(0, (me.unwrap_or(0), position));
+    }
+    let mut assigned = meta::assign_positions(&meta, &team);
+    let my_pos = if mine && !assigned.is_empty() { Some(assigned.remove(0)) } else { None };
+    let mates: Vec<(i64, Option<u8>)> = teammates.iter().enumerate().map(|(i, &a)| (a, assigned.get(i).copied())).collect();
+    let open: Vec<u8> = match my_pos {
+        Some(p) => vec![p],
+        None => (1..=5).filter(|p| !assigned.contains(p)).collect(),
+    };
+    let mut allies = teammates.clone();
+    allies.extend(me);
     let dnames = |ids: &[i64]| -> Vec<String> { ids.iter().filter_map(|i| meta.heroes.get(i)).map(|h| h.dname.clone()).collect() };
+    let shown = |list: &[(i64, Option<u8>)]| -> Vec<DraftHero> {
+        list.iter()
+            .filter_map(|&(id, pos)| meta.heroes.get(&id).map(|h| DraftHero { name: h.name.clone(), dname: h.dname.clone(), pos }))
+            .collect()
+    };
+    let mut with_me = mates.clone();
+    with_me.extend(me.map(|m| (m, my_pos)));
+    let (shown_allies, shown_enemies) = (shown(&with_me), shown(&enemies.iter().map(|&e| (e, None)).collect::<Vec<_>>()));
 
     let blind = mode == Mode::Turbo;
     let draft = match gs.game_state.as_str() {
-        gsi::HERO_SELECTION => Some(DraftView {
+        // Once you have a hero, how it fares against theirs matters more than other picks.
+        gsi::HERO_SELECTION if me.is_none() => Some(DraftView {
             view: if blind { "blind" } else { "counter" },
-            allies: dnames(&allies),
-            enemies: dnames(&enemies),
-            picks: meta::suggest(&meta, &allies, if blind { &[] } else { &enemies }, mode, blind),
+            allies: shown_allies,
+            enemies: shown_enemies,
+            picks: meta::suggest(&meta, &teammates, if blind { &[] } else { &enemies }, mode, &open),
+            open,
             lane: vec![],
         }),
-        s if LANE_STATES.contains(&s) => Some(DraftView {
+        s if s == gsi::HERO_SELECTION || LANE_STATES.contains(&s) => Some(DraftView {
             view: "lane",
-            allies: dnames(&allies),
-            enemies: dnames(&enemies),
+            allies: shown_allies,
+            enemies: shown_enemies,
+            open: vec![],
             picks: vec![],
-            lane: meta::lane_tips(&meta, &app.counters, me, &enemies),
+            lane: meta::lane_tips(&meta, &app.counters, mode, me, &enemies),
         }),
         _ => None,
     };
     let in_game = matches!(gs.game_state.as_str(), gsi::PRE_GAME | gsi::IN_PROGRESS);
-    let teammates: Vec<i64> = allies.iter().copied().filter(|a| Some(*a) != me).collect();
     let team_items = if in_game || LANE_STATES.contains(&gs.game_state.as_str()) {
-        meta::team_items(&meta, profile, &teammates, gs.clock)
+        meta::team_items(&meta, profile, &app.profiles.roles, &mates, gs.clock)
     } else {
         vec![]
     };
@@ -169,7 +210,9 @@ fn hud(app: &App) -> Hud {
         vec![]
     };
     let (stage, items) = match me {
-        Some(h) if in_game || gs.game_state == gsi::STRATEGY_TIME => meta::item_plan(&meta, profile, h, gs),
+        Some(h) if in_game || gs.game_state == gsi::STRATEGY_TIME => {
+            meta::item_plan(&meta, profile, &app.profiles.roles, my_pos, h, gs)
+        }
         _ => (String::new(), vec![]),
     };
     let (timers, strip) = if in_game { mode::timers(profile, gs.clock) } else { (vec![], vec![]) };
@@ -196,6 +239,8 @@ fn hud(app: &App) -> Hud {
         game_state: gs.game_state.clone(),
         clock: gs.clock,
         hero: me.and_then(|m| meta.heroes.get(&m)).map(|h| h.dname.clone()),
+        position: my_pos,
+        position_set: position.is_some(),
         gold: gs.gold,
         gpm: gs.gpm,
         timers,
@@ -267,6 +312,7 @@ fn coach_input(st: &App) -> (String, Vec<(String, String)>) {
     let mut lines = vec![
         format!("patch={patch} mode={:?} state={state} clock={}s", h.mode, h.clock),
         format!("hero={} ({roles})", h.hero.as_deref().unwrap_or("not picked yet")),
+        format!("position={}", h.position.map_or("unknown".into(), |p| p.to_string())),
         format!("gold={} gpm={} xpm={} last_hits={}", gs.gold, gs.gpm, gs.xpm, gs.last_hits),
         format!("owned={}", owned.join(", ")),
         format!("allies={}", h.allies.join(", ")),
@@ -282,7 +328,8 @@ fn coach_input(st: &App) -> (String, Vec<(String, String)>) {
     }
     if let Some(d) = &h.draft {
         if !d.picks.is_empty() {
-            lines.push(format!("suggested picks={}", list(d.picks.iter().map(|p| format!("{} ({})", p.dname, p.tags.join(" "))).collect())));
+            let pick = |p: &Suggestion| format!("{} pos {} ({:+.1}% win chance)", p.dname, p.pos.unwrap_or(0), p.score * 100.0);
+            lines.push(format!("suggested picks={}", list(d.picks.iter().map(pick).collect())));
         }
         if !d.lane.is_empty() {
             lines.push(format!("lane={}", list(d.lane.iter().map(|l| format!("{}: {}", l.dname, l.tips.join(" "))).collect())));
@@ -384,7 +431,12 @@ async fn draft_loop(app: AppHandle) {
 fn reload_data(st: &App) {
     let loaded = db::load_meta(&st.db.lock().unwrap());
     match loaded {
-        Ok(m) => *st.meta.write().unwrap() = m,
+        Ok(mut m) => {
+            for h in m.heroes.values_mut() {
+                h.positions = st.positions.get(h.name.trim_start_matches("npc_dota_hero_")).cloned().unwrap_or_default();
+            }
+            *st.meta.write().unwrap() = m;
+        }
         Err(e) => eprintln!("loading hero data: {e}"),
     }
     *st.matcher.write().unwrap() = Matcher::load_dir(&portraits_dir(), &st.layout);
@@ -402,7 +454,7 @@ async fn run_sync(app: AppHandle, force: bool) {
         let _ = app.emit("sync", msg);
     };
     let account = st.settings.lock().unwrap().account_id;
-    let result = sync::sync(&st.db, &portraits_dir(), account, &st.profiles.patch, force, &set_status).await;
+    let result = sync::sync(&st.db, &settings::data_dir(), account, &st.profiles.patch, force, &set_status).await;
     reload_data(&st);
     set_status(match result {
         Ok(()) => "Synced".into(),
@@ -489,6 +541,21 @@ fn set_mode(app: AppHandle, mode: Option<Mode>) {
 }
 
 #[tauri::command]
+fn set_position(app: AppHandle, position: Option<u8>) -> Result<(), String> {
+    if position.is_some_and(|p| !(1..=5).contains(&p)) {
+        return Err("position must be 1-5".into());
+    }
+    let st = app.state::<State>();
+    {
+        let mut s = st.settings.lock().unwrap();
+        s.position = position;
+        s.save().map_err(|e| e.to_string())?;
+    }
+    emit_hud(&app);
+    Ok(())
+}
+
+#[tauri::command]
 fn toggle_hud(app: AppHandle) {
     toggle_panels(&app);
 }
@@ -560,7 +627,7 @@ fn setup_info(st: tauri::State<State>) -> SetupInfo {
         port: s.port,
         account_id: s.account_id,
         heroes: db::count(&c, "heroes"),
-        matchups: db::count(&c, "hero_matchups"),
+        matchups: db::count(&c, "hero_pairs"),
         portraits,
         patch: db::kv_get(&c, "patch"),
         synced_at: db::kv_get(&c, "synced_at").and_then(|v| v.parse().ok()),
@@ -784,6 +851,7 @@ pub fn run(mock_draft: Option<PathBuf>) {
                 matcher: Default::default(),
                 profiles: settings::data_file("modes.json", include_str!("../data/modes.json"))?,
                 counters: settings::data_file("counters.json", include_str!("../data/counters.json"))?,
+                positions: settings::data_file("positions.json", include_str!("../data/positions.json"))?,
                 layout,
                 capturer: platform::screen_capturer(mock_draft.clone(), settings.capture),
                 mock_draft,
@@ -849,6 +917,7 @@ pub fn run(mock_draft: Option<PathBuf>) {
         .invoke_handler(tauri::generate_handler![
             get_hud,
             set_mode,
+            set_position,
             toggle_hud,
             quit,
             setup_info,

@@ -1,7 +1,10 @@
 use crate::db;
+use crate::mode::Mode;
 use anyhow::{bail, Context};
 use rusqlite::{params, Connection};
+use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -11,6 +14,12 @@ const PATCHES: &str = "https://www.dota2.com/datafeed/patchnoteslist?language=en
 const PATCHNOTES: &str = "https://www.dota2.com/datafeed/patchnotes?language=english&version=";
 const CDN: &str = "https://cdn.cloudflare.steamstatic.com";
 const HERO_TTL_SECS: i64 = 7 * 86400;
+const PAIRS_TTL_SECS: i64 = 86400;
+// Pro item builds still held Cornucopia eight months after 7.41 removed it, so look back well past that.
+const REMOVALS_LOOKBACK_SECS: i64 = 2 * 365 * 86400;
+/// (mode, OpenDota game_mode, newest public matches to count): All Pick and Turbo. That is about a day
+/// of games, roughly 1000 per hero pair, and keeps each query under the explorer's 15 s limit.
+const LINEUPS: [(Mode, i64, u32); 2] = [(Mode::Normal, 22, 500_000), (Mode::Turbo, 23, 300_000)];
 // OpenDota's free tier allows 60 requests per minute.
 const OPENDOTA_GAP: Duration = Duration::from_millis(1100);
 const STAGES: [&str; 4] = ["start_game_items", "early_game_items", "mid_game_items", "late_game_items"];
@@ -27,6 +36,24 @@ fn is_timing(text: &str) -> bool {
     let c: Vec<char> = lower.chars().collect();
     let clock = (1..c.len().saturating_sub(1)).any(|i| c[i] == ':' && c[i - 1].is_ascii_digit() && c[i + 1].is_ascii_digit());
     OBJECTIVE_WORDS.iter().any(|w| lower.contains(w)) && (clock || TIME_WORDS.iter().any(|w| lower.contains(w)))
+}
+
+/// Ids of items whose latest mention in `patches` (patch notes, oldest first) removes them from the game.
+/// Any later entry for an item, a "New Item" or a plain change, means it is back (Quarterstaff in 7.42).
+pub fn removed_items(patches: &[Value]) -> HashSet<i64> {
+    let mut removed = HashSet::new();
+    for p in patches {
+        for item in ["items", "neutral_items"].iter().flat_map(|k| p[*k].as_array().into_iter().flatten()) {
+            let Some(id) = item["ability_id"].as_i64().filter(|&id| id > 0) else { continue };
+            let notes = item["ability_notes"].as_array().into_iter().flatten().filter_map(|n| n["note"].as_str());
+            if notes.map(str::trim).any(|n| n == "Item removed from the game" || n == "Removed") {
+                removed.insert(id);
+            } else {
+                removed.remove(&id);
+            }
+        }
+    }
+    removed
 }
 
 /// Patch-note lines that mention anything the timer tables encode.
@@ -60,9 +87,9 @@ pub fn timing_notes(general: &Value) -> Vec<String> {
     out
 }
 
-/// Hero names become file names, so only `npc_dota_hero_` plus lowercase letters, digits and `_` pass.
-fn safe_hero_name(name: &str) -> bool {
-    name.strip_prefix("npc_dota_hero_")
+/// Hero and item names become file names, so only `prefix` plus lowercase letters, digits and `_` pass.
+fn safe_name(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix)
         .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'))
 }
 
@@ -77,6 +104,10 @@ struct Api {
 
 impl Api {
     async fn get(&mut self, url: &str) -> anyhow::Result<Value> {
+        self.get_as(url).await
+    }
+
+    async fn get_as<T: DeserializeOwned>(&mut self, url: &str) -> anyhow::Result<T> {
         let mut backoff = Duration::from_secs(2);
         for _ in 0..6 {
             if url.starts_with(OPENDOTA) {
@@ -100,18 +131,88 @@ impl Api {
     }
 }
 
-/// Pulls patches, constants, meta stats, portraits, per-hero matchups/builds and the player's pool.
-/// Per-hero data is refetched only when older than a week or when a new patch appears.
+#[derive(Deserialize)]
+struct Lineup {
+    w: bool,
+    r: [i64; 5],
+    d: [i64; 5],
+}
+
+#[derive(Deserialize)]
+struct Lineups {
+    #[serde(default)]
+    rows: Vec<Lineup>,
+    /// The explorer reports SQL errors and timeouts here, with HTTP 200.
+    err: Option<String>,
+}
+
+type Pairs = HashMap<(i64, i64), (i64, i64)>;
+
+/// (hero vs enemy, hero with ally, hero alone as (h, h)), each as (games, wins) for the hero.
+fn count_pairs(rows: &[Lineup]) -> (Pairs, Pairs, Pairs) {
+    let (mut vs, mut with, mut base) = (Pairs::new(), Pairs::new(), Pairs::new());
+    let add = |m: &mut Pairs, k, win: bool| {
+        let e = m.entry(k).or_default();
+        e.0 += 1;
+        e.1 += win as i64;
+    };
+    for l in rows.iter().filter(|l| !l.r.contains(&0) && !l.d.contains(&0)) {
+        for (team, foes, win) in [(&l.r, &l.d, l.w), (&l.d, &l.r, !l.w)] {
+            for &h in team {
+                add(&mut base, (h, h), win);
+                foes.iter().for_each(|&e| add(&mut vs, (h, e), win));
+                team.iter().filter(|&&a| a != h).for_each(|&a| add(&mut with, (h, a), win));
+            }
+        }
+    }
+    (vs, with, base)
+}
+
+/// Counts matchups and synergy over the newest public matches of each mode into `hero_pairs`.
+async fn pull_pairs(api: &mut Api, db: &Mutex<Connection>, progress: &(dyn Fn(String) + Send + Sync)) -> anyhow::Result<()> {
+    for (mode, game_mode, limit) in LINEUPS {
+        progress(format!("Matchups from recent {mode:?} games"));
+        let sql = format!(
+            "SELECT radiant_win w, radiant_team r, dire_team d FROM public_matches \
+             WHERE game_mode = {game_mode} AND radiant_team[1] > 0 ORDER BY match_id DESC LIMIT {limit}"
+        );
+        let url = reqwest::Url::parse_with_params(&format!("{OPENDOTA}/explorer"), [("sql", sql)])?;
+        let lineups: Lineups = api.get_as(url.as_str()).await?;
+        if let Some(e) = lineups.err {
+            bail!("OpenDota explorer: {e}");
+        }
+        let (vs, with, base) = count_pairs(&lineups.rows);
+        let mode = if mode == Mode::Turbo { "turbo" } else { "normal" };
+        let mut c = db.lock().unwrap();
+        let tx = c.transaction()?;
+        tx.execute("DELETE FROM hero_pairs WHERE mode = ?1", [mode])?;
+        let mut insert = tx.prepare("INSERT INTO hero_pairs(mode, kind, a, b, games, wins) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?;
+        for (kind, pairs) in [("vs", &vs), ("with", &with), ("base", &base)] {
+            for ((a, b), (g, w)) in pairs {
+                insert.execute(params![mode, kind, a, b, g, w])?;
+            }
+        }
+        drop(insert);
+        tx.commit()?;
+    }
+    db::kv_set(&db.lock().unwrap(), "pairs_at", &now().to_string())?;
+    Ok(())
+}
+
+/// Pulls patches, constants, meta stats, portraits, item icons, matchups, per-hero builds and the
+/// player's pool. Per-hero data is refetched when older than a week, matchups when older than a day,
+/// and both when a new patch appears.
 pub async fn sync(
     db: &Mutex<Connection>,
-    portraits: &Path,
+    data: &Path,
     account_id: Option<u32>,
     tables_patch: &str,
     force: bool,
     progress: &(dyn Fn(String) + Send + Sync),
 ) -> anyhow::Result<()> {
     let mut api = Api {
-        http: reqwest::Client::builder().user_agent("LowRank/0.1").timeout(Duration::from_secs(30)).build()?,
+        // Long enough for the ~30 MB matchup download on a slow line.
+        http: reqwest::Client::builder().user_agent("LowRank/0.1").timeout(Duration::from_secs(120)).build()?,
         last_opendota: None,
     };
     let lock = || db.lock().unwrap();
@@ -147,11 +248,37 @@ pub async fn sync(
     }
     db::kv_set(&lock(), "timer_notes", &serde_json::to_string(&timer_notes)?)?;
 
+    // Base win rates come from your medal and its neighbours, the games most like yours.
+    let medal = match account_id {
+        Some(a) => api.get(&format!("{OPENDOTA}/players/{a}")).await.ok().and_then(|p| p["rank_tier"].as_i64()).map(|t| t / 10),
+        None => None,
+    };
+
+    // OpenDota's constants keep removed items, and their item builds include games from before the removal;
+    // only Valve's patch notes say an item is gone.
+    let known: Option<HashSet<i64>> = db::kv_get(&lock(), "removed_items").and_then(|v| serde_json::from_str(&v).ok());
+    let removed = match known {
+        Some(ids) if !force && !new_patch => ids,
+        _ => {
+            let mut recent: Vec<&(String, i64)> = patches.iter().filter(|p| p.1 > now() - REMOVALS_LOOKBACK_SECS).collect();
+            recent.sort_by_key(|p| p.1);
+            let mut notes = vec![];
+            for (name, _) in recent {
+                progress(format!("Reading {name} item changes"));
+                notes.push(api.get(&format!("{PATCHNOTES}{name}")).await?);
+            }
+            let ids = removed_items(&notes);
+            db::kv_set(&lock(), "removed_items", &serde_json::to_string(&ids)?)?;
+            ids
+        }
+    };
+
     progress("Hero constants".into());
     let heroes = api.get(&format!("{OPENDOTA}/constants/heroes")).await?;
     let stats = api.get(&format!("{OPENDOTA}/heroStats")).await?;
     let items = api.get(&format!("{OPENDOTA}/constants/items")).await?;
-    let mut item_names = std::collections::HashMap::new();
+    let mut item_names = HashMap::new();
+    let mut item_imgs = vec![];
     {
         let mut c = lock();
         let tx = c.transaction()?;
@@ -163,18 +290,33 @@ pub async fn sync(
             )?;
         }
         for s in stats.as_array().context("heroStats")? {
+            let n = |k: String| s[k].as_i64().unwrap_or(0);
+            let (picks, wins) = match medal {
+                Some(m) => (m - 1..=m + 1).fold((0, 0), |(p, w), b| (p + n(format!("{b}_pick")), w + n(format!("{b}_win")))),
+                None => (n("pub_pick".into()), n("pub_win".into())),
+            };
             tx.execute(
                 "UPDATE heroes SET pub_picks = ?2, pub_wins = ?3, turbo_picks = ?4, turbo_wins = ?5 WHERE id = ?1",
-                params![s["id"].as_i64(), s["pub_pick"].as_i64(), s["pub_win"].as_i64(), s["turbo_picks"].as_i64(), s["turbo_wins"].as_i64()],
+                params![s["id"].as_i64(), picks, wins, s["turbo_picks"].as_i64(), s["turbo_wins"].as_i64()],
             )?;
         }
+        tx.execute("DELETE FROM items", [])?;
         for (key, i) in items.as_object().context("items")? {
             let (Some(id), Some(dname)) = (i["id"].as_i64(), i["dname"].as_str()) else { continue };
+            if removed.contains(&id) {
+                continue;
+            }
             let name = format!("item_{key}");
+            let components: Vec<String> =
+                i["components"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|c| format!("item_{c}")).collect();
+            let cost = i["cost"].as_i64().unwrap_or(0);
             tx.execute(
-                "INSERT OR REPLACE INTO items(name, id, dname, cost, assembled) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![name, id, dname, i["cost"].as_i64().unwrap_or(0), i["components"].as_array().is_some_and(|c| !c.is_empty())],
+                "INSERT OR REPLACE INTO items(name, id, dname, cost, assembled, components) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![name, id, dname, cost, !components.is_empty(), serde_json::to_string(&components)?],
             )?;
+            if let Some(img) = i["img"].as_str().filter(|_| cost > 0 && !key.starts_with("recipe_")) {
+                item_imgs.push((name.clone(), img.to_string()));
+            }
             item_names.insert(id.to_string(), name);
         }
         tx.commit()?;
@@ -193,41 +335,38 @@ pub async fn sync(
         rows
     };
 
-    std::fs::create_dir_all(portraits)?;
-    for (i, (_, name, img, _)) in rows.iter().enumerate() {
-        // Both come from OpenDota: a bad name could escape the portrait folder, and a path not starting
-        // with '/' (e.g. "@host/x") would send the request to another host.
-        if !safe_hero_name(name) || !img.starts_with('/') {
-            eprintln!("skipping portrait for unexpected hero entry {name:?}");
+    let (portraits, icons) = (data.join("portraits"), data.join("items"));
+    std::fs::create_dir_all(&portraits)?;
+    std::fs::create_dir_all(&icons)?;
+    let heroes_imgs = rows.iter().map(|(_, n, img, _)| (n, img, "npc_dota_hero_", &portraits));
+    let mut images = vec![];
+    for (name, img, prefix, dir) in heroes_imgs.chain(item_imgs.iter().map(|(n, img)| (n, img, "item_", &icons))) {
+        // Both come from OpenDota: a bad name could escape the image folder, and a path not starting with
+        // '/' (e.g. "@host/x") would send the request to another host.
+        if !safe_name(name, prefix) || !img.starts_with('/') {
+            eprintln!("skipping image for unexpected entry {name:?}");
             continue;
         }
-        let file = portraits.join(format!("{name}.png"));
-        if file.exists() {
-            continue;
+        let file = dir.join(format!("{name}.png"));
+        if !file.exists() {
+            images.push((file, format!("{CDN}{}", img.split('?').next().unwrap_or_default())));
         }
-        progress(format!("Portraits {}/{}", i + 1, rows.len()));
-        let url = format!("{CDN}{}", img.split('?').next().unwrap_or_default());
-        match async { api.http.get(&url).send().await?.error_for_status()?.bytes().await }.await {
+    }
+    for (i, (file, url)) in images.iter().enumerate() {
+        progress(format!("Portraits and item icons {}/{}", i + 1, images.len()));
+        match async { api.http.get(url).send().await?.error_for_status()?.bytes().await }.await {
             Ok(bytes) => std::fs::write(file, bytes)?,
-            Err(e) => eprintln!("portrait {name}: {e}"),
+            Err(e) => eprintln!("image {}: {e}", file.display()),
         }
     }
 
     let due: Vec<&(i64, String, String, i64)> = rows.iter().filter(|r| r.3 < stale_before).collect();
     for (i, (id, _, _, _)) in due.iter().enumerate() {
-        progress(format!("Matchups and builds {}/{}", i + 1, due.len()));
-        let matchups = api.get(&format!("{OPENDOTA}/heroes/{id}/matchups")).await?;
+        progress(format!("Item builds {}/{}", i + 1, due.len()));
         let builds = api.get(&format!("{OPENDOTA}/heroes/{id}/itemPopularity")).await?;
         let bench = api.get(&format!("{OPENDOTA}/benchmarks?hero_id={id}")).await?;
         let mut c = lock();
         let tx = c.transaction()?;
-        tx.execute("DELETE FROM hero_matchups WHERE hero_id = ?1", [id])?;
-        for m in matchups.as_array().into_iter().flatten() {
-            tx.execute(
-                "INSERT OR REPLACE INTO hero_matchups(hero_id, vs_id, games, wins) VALUES (?1, ?2, ?3, ?4)",
-                params![id, m["hero_id"].as_i64(), m["games_played"].as_i64(), m["wins"].as_i64()],
-            )?;
-        }
         tx.execute("DELETE FROM hero_item_builds WHERE hero_id = ?1", [id])?;
         for stage in STAGES {
             for (item_id, n) in builds[stage].as_object().into_iter().flatten() {
@@ -250,6 +389,14 @@ pub async fn sync(
         }
         tx.execute("UPDATE heroes SET synced_at = ?2 WHERE id = ?1", params![id, now()])?;
         tx.commit()?;
+    }
+
+    let pairs_at = db::kv_get(&lock(), "pairs_at").and_then(|v| v.parse().ok()).unwrap_or(0);
+    if force || new_patch || pairs_at < now() - PAIRS_TTL_SECS {
+        // The explorer is a shared service; without it the last counts (or meta win rates alone) still work.
+        if let Err(e) = pull_pairs(&mut api, db, progress).await {
+            eprintln!("matchups: {e:#}");
+        }
     }
 
     if let Some(account) = account_id {
@@ -281,12 +428,46 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn hero_names_cannot_escape_the_portrait_folder() {
-        assert!(safe_hero_name("npc_dota_hero_antimage"));
-        assert!(safe_hero_name("npc_dota_hero_life_stealer"));
+    fn names_cannot_escape_the_image_folders() {
+        assert!(safe_name("npc_dota_hero_antimage", "npc_dota_hero_"));
+        assert!(safe_name("npc_dota_hero_life_stealer", "npc_dota_hero_"));
+        assert!(safe_name("item_travel_boots_2", "item_"));
         for bad in ["npc_dota_hero_", "npc_dota_hero_../../x", "/etc/x", "npc_dota_hero_Axe", "antimage", "npc_dota_hero_a/b"] {
-            assert!(!safe_hero_name(bad), "{bad}");
+            assert!(!safe_name(bad, "npc_dota_hero_"), "{bad}");
         }
+        assert!(!safe_name("item_../x", "item_") && !safe_name("npc_dota_hero_axe", "item_"));
+    }
+
+    #[test]
+    fn counts_pairs_from_both_sides() {
+        let rows: Lineups = serde_json::from_value(json!({ "rows": [
+            { "w": true, "r": [1, 2, 3, 4, 5], "d": [6, 7, 8, 9, 10] },
+            { "w": false, "r": [1, 6, 11, 12, 13], "d": [2, 14, 15, 16, 17] },
+            { "w": true, "r": [0, 0, 0, 0, 0], "d": [0, 0, 0, 0, 0] }
+        ]}))
+        .unwrap();
+        let (vs, with, base) = count_pairs(&rows.rows);
+        assert_eq!((vs[&(1, 6)], vs[&(6, 1)]), ((1, 1), (1, 0)));
+        assert_eq!((vs[&(1, 2)], vs[&(2, 1)]), ((1, 0), (1, 1)));
+        assert_eq!((with[&(1, 2)], with[&(1, 6)], with.get(&(1, 1))), ((1, 1), (1, 0), None));
+        assert_eq!((base[&(1, 1)], base[&(2, 2)], base.get(&(0, 0))), ((2, 1), (2, 2), None));
+    }
+
+    #[test]
+    fn removed_items_follow_the_latest_patch() {
+        let removal = |id: i64| json!({ "ability_id": id, "ability_notes": [{ "note": "Item removed from the game" }] });
+        let notes = [
+            json!({ "items": [removal(10), removal(1125)], "neutral_items": [
+                { "ability_id": 1590, "ability_notes": [{ "note": "Removed" }] }] }),
+            json!({ "items": [
+                { "ability_id": 1854, "ability_notes": [{ "note": "Gaining max stacks requirement for the speedup buff is removed" }] },
+                { "ability_id": -1, "ability_notes": [{ "note": "Removed" }] }] }),
+            json!({ "items": [
+                removal(7),
+                { "ability_id": 10, "ability_notes": [{ "note": "Costs 900g" }] },
+                { "ability_id": 1955, "title": "<span class=\"New\">New Item</span>", "ability_notes": [] }] }),
+        ];
+        assert_eq!(removed_items(&notes), HashSet::from([7, 1125, 1590]));
     }
 
     #[test]

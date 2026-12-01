@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
     #[default]
@@ -66,10 +66,24 @@ pub struct Profile {
     pub boost_items: Vec<String>,
 }
 
+/// Item lists that depend on the position you play rather than on the mode.
+#[derive(Deserialize, Clone, Default)]
+#[serde(default)]
+pub struct Roles {
+    /// After the horn, positions 4 and 5 only get these out of a hero's popular items.
+    pub support_items: Vec<String>,
+    /// Never suggested to positions 1-3.
+    pub support_only: Vec<String>,
+    /// Never suggested to positions 4-5.
+    pub core_only: Vec<String>,
+}
+
 #[derive(Deserialize, Clone)]
 pub struct Profiles {
     /// Patch the tables were last checked against.
     pub patch: String,
+    #[serde(default)]
+    pub roles: Roles,
     pub normal: Profile,
     pub turbo: Profile,
 }
