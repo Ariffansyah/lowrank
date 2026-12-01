@@ -2,6 +2,6 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Companion and HUD panel windows",
-  "windows": ["main", "overlay", "items", "invoker"],
+  "windows": ["main", "overlay", "items", "invoker", "grid"],
   "permissions": ["core:default"]
 }

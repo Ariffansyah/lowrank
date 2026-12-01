@@ -56,6 +56,8 @@ struct Live {
     manual_mode: Option<Mode>,
     spell_ready: HashMap<String, i64>,
     slots: Vec<Option<String>>,
+    /// The hero picker was seen where the layout puts it, this draft.
+    grid: bool,
     draft_status: String,
     sync_status: String,
     gsi_error: String,
@@ -91,7 +93,29 @@ struct DraftView {
     /// Positions the picks are for.
     open: Vec<u8>,
     picks: Vec<Suggestion>,
+    /// A rating on every hero in the picker, once it has been seen on screen.
+    grid: Vec<GridTile>,
     lane: Vec<LaneTip>,
+}
+
+#[derive(Serialize, Clone)]
+struct GridTile {
+    /// `[x, y, w, h]` in units of screen height, `x` from the centre.
+    rect: [f32; 4],
+    score: f64,
+    fits: bool,
+}
+
+fn grid_tiles(grid: &draft::Grid, meta: &Meta, rated: &[Suggestion]) -> Vec<GridTile> {
+    let groups = meta::picker_groups(meta);
+    let counts: Vec<usize> = groups.iter().map(Vec::len).collect();
+    let by_name: HashMap<&str, &Suggestion> = rated.iter().map(|s| (s.name.as_str(), s)).collect();
+    groups
+        .iter()
+        .zip(grid.cells(&counts))
+        .flat_map(|(heroes, cells)| heroes.iter().zip(cells))
+        .filter_map(|(h, rect)| by_name.get(h.name.as_str()).map(|s| GridTile { rect, score: s.score, fits: s.fits }))
+        .collect()
 }
 
 const LANE_STATES: [&str; 4] =
@@ -178,13 +202,18 @@ fn hud(app: &App) -> Hud {
     let (shown_allies, shown_enemies) = (shown(&with_me), shown(&enemies.iter().map(|&e| (e, None)).collect::<Vec<_>>()));
 
     let blind = mode == Mode::Turbo;
+    let seen: &[i64] = if blind { &[] } else { &enemies };
     let draft = match gs.game_state.as_str() {
         // Once you have a hero, how it fares against theirs matters more than other picks.
         gsi::HERO_SELECTION if me.is_none() => Some(DraftView {
             view: if blind { "blind" } else { "counter" },
             allies: shown_allies,
             enemies: shown_enemies,
-            picks: meta::suggest(&meta, &teammates, if blind { &[] } else { &enemies }, mode, &open),
+            picks: meta::suggest(&meta, &teammates, seen, mode, &open),
+            grid: match &app.layout.grid {
+                Some(g) if live.grid => grid_tiles(g, &meta, &meta::rate(&meta, &teammates, seen, mode, &open)),
+                _ => vec![],
+            },
             open,
             lane: vec![],
         }),
@@ -194,6 +223,7 @@ fn hud(app: &App) -> Hud {
             enemies: shown_enemies,
             open: vec![],
             picks: vec![],
+            grid: vec![],
             lane: meta::lane_tips(&meta, &app.counters, mode, me, &enemies),
         }),
         _ => None,
@@ -263,7 +293,14 @@ fn hud(app: &App) -> Hud {
 }
 
 fn emit_hud(app: &AppHandle) {
-    let _ = app.emit("hud", hud(&app.state::<State>()));
+    let h = hud(&app.state::<State>());
+    // The picker panel covers the whole screen, so it is only mapped while it has ratings and the HUD is on.
+    let want = h.draft.as_ref().is_some_and(|d| !d.grid.is_empty())
+        && app.get_webview_window("overlay").is_some_and(|w| w.is_visible().unwrap_or(false));
+    if let Some(w) = app.get_webview_window("grid").filter(|w| w.is_visible().unwrap_or(false) != want) {
+        let _ = if want { w.show() } else { w.hide() };
+    }
+    let _ = app.emit("hud", h);
 }
 
 fn on_gsi(app: &AppHandle, payload: serde_json::Value) {
@@ -392,7 +429,11 @@ async fn draft_loop(app: AppHandle) {
     loop {
         tick.tick().await;
         let st = app.state::<State>().inner().clone();
-        let in_draft = CAPTURE_STATES.contains(&st.live.lock().unwrap().gs.game_state.as_str());
+        let (in_draft, picking) = {
+            let live = st.live.lock().unwrap();
+            let gs = &live.gs;
+            (CAPTURE_STATES.contains(&gs.game_state.as_str()), gs.game_state == gsi::HERO_SELECTION && gs.hero.is_none())
+        };
         let st2 = st.clone();
         let read = tauri::async_runtime::spawn_blocking(move || {
             st2.capturer.set_active(in_draft || st2.capture_test.load(Ordering::SeqCst));
@@ -403,14 +444,18 @@ async fn draft_loop(app: AppHandle) {
             if m.len() == 0 {
                 return Some(Err(anyhow::anyhow!("No hero portraits cached; run Data Sync")));
             }
-            Some(st2.capturer.capture().map(|frame| draft::read_slots(&frame, &st2.layout, &m)))
+            Some(st2.capturer.capture().map(|frame| {
+                let counts: Vec<usize> = meta::picker_groups(&st2.meta.read().unwrap()).iter().map(Vec::len).collect();
+                let grid = picking && st2.layout.grid.as_ref().is_some_and(|g| g.shown(&frame, &counts));
+                (draft::read_slots(&frame, &st2.layout, &m), grid)
+            }))
         })
         .await;
         let Ok(Some(read)) = read else { continue };
         {
             let mut live = st.live.lock().unwrap();
             match read {
-                Ok(slots) => {
+                Ok((slots, grid)) => {
                     live.slots.resize(10, None);
                     // Locked picks never change, so a slot that is momentarily unreadable keeps its hero.
                     for (have, seen) in live.slots.iter_mut().zip(slots) {
@@ -418,8 +463,13 @@ async fn draft_loop(app: AppHandle) {
                             *have = seen;
                         }
                     }
+                    // The picker stays put until you pick, so one good look is enough; a hovered tile can spoil the next.
+                    live.grid |= grid;
                     let n = live.slots.iter().flatten().count();
                     live.draft_status = format!("Top bar: {n}/10 heroes read");
+                    if picking && !live.grid {
+                        live.draft_status += "; hero grid not recognised";
+                    }
                 }
                 Err(e) => live.draft_status = format!("Capture failed: {e}"),
             }
@@ -474,11 +524,12 @@ async fn sync_loop(app: AppHandle) {
 }
 
 /// (window label, spot, layer-shell namespace) for each HUD panel.
-fn panels(at: HudPlacement) -> [(&'static str, Spot, &'static str); 3] {
+fn panels(at: HudPlacement) -> [(&'static str, Spot, &'static str); 4] {
     [
         ("overlay", Spot::Top { right: at.right, x: at.x, y: at.y }, "lowrank-hud"),
         ("items", Spot::Top { right: at.items.right, x: at.items.x, y: at.items.y }, "lowrank-items"),
         ("invoker", Spot::BottomCenter { bottom: at.invoker_bottom }, "lowrank-invoker"),
+        ("grid", Spot::Full, "lowrank-grid"),
     ]
 }
 
@@ -492,6 +543,8 @@ fn toggle_panels(app: &AppHandle) {
             let _ = w.hide();
         }
     }
+    // emit_hud shows or hides the picker panel to match.
+    emit_hud(app);
 }
 
 fn show_main(app: &AppHandle) {
@@ -873,6 +926,9 @@ pub fn run(mock_draft: Option<PathBuf>) {
                     w.set_ignore_cursor_events(true)?;
                     if label == "overlay" {
                         app.state::<State>().hud_layer.store(layer, Ordering::Relaxed);
+                    }
+                    if label == "grid" {
+                        w.hide()?;
                     }
                 }
             }

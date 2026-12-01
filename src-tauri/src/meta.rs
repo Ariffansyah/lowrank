@@ -9,6 +9,8 @@ pub struct Hero {
     pub name: String,
     pub dname: String,
     pub roles: Vec<String>,
+    /// Primary attribute as OpenDota names it: "str", "agi", "int" or "all".
+    pub attr: String,
     /// Picks and wins in your rank bracket (all public games when the rank is unknown).
     pub pub_picks: i64,
     pub pub_wins: i64,
@@ -131,6 +133,8 @@ pub struct Suggestion {
     pub dname: String,
     /// The open position this hero would play.
     pub pos: Option<u8>,
+    /// Plays one of the open positions.
+    pub fits: bool,
     /// Estimated change in win chance (0.03 = +3 points): the sum of the four parts below.
     pub score: f64,
     pub meta: f64,
@@ -149,21 +153,20 @@ const NOTABLE: f64 = 0.004;
 const OFF_ROLE: f64 = 0.01;
 
 /// Score(h) = bracket win rate + matchups against enemies + synergy with allies + comfort, all as
-/// win-chance edges, for heroes that play one of the `open` positions (any position when empty).
+/// win-chance edges, for every hero not picked yet. A hero that plays none of the `open` positions (any
+/// position when empty) gets `fits: false` and the off-role penalty for one step past its last position.
 /// Turbo hides enemy picks, so callers pass no enemies there.
-pub fn suggest(meta: &Meta, allies: &[i64], enemies: &[i64], mode: Mode, open: &[u8]) -> Vec<Suggestion> {
+pub fn rate(meta: &Meta, allies: &[i64], enemies: &[i64], mode: Mode, open: &[u8]) -> Vec<Suggestion> {
     let named = |others: &[i64], f: &dyn Fn(i64) -> Option<f64>| -> Vec<(String, f64)> {
         others.iter().filter_map(|o| Some((meta.heroes.get(o)?.dname.clone(), f(*o)?))).collect()
     };
-    let mut out: Vec<Suggestion> = meta
-        .heroes
+    meta.heroes
         .values()
         .filter(|h| !allies.contains(&h.id) && !enemies.contains(&h.id))
-        .filter_map(|h| {
-            let (pos, off_role) = match h.positions.iter().position(|p| open.is_empty() || open.contains(p)) {
-                Some(i) => (Some(h.positions[i]), i),
-                None if h.positions.is_empty() => (None, 0),
-                None => return None,
+        .map(|h| {
+            let (pos, off_role, fits) = match h.positions.iter().position(|p| open.is_empty() || open.contains(p)) {
+                Some(i) => (Some(h.positions[i]), i, true),
+                None => (None, h.positions.len(), h.positions.is_empty()),
             };
             let mut vs = named(enemies, &|e| meta.matchup(mode, h.id, e));
             let mut with = named(allies, &|a| meta.synergy(mode, h.id, a));
@@ -181,10 +184,11 @@ pub fn suggest(meta: &Meta, allies: &[i64], enemies: &[i64], mode: Mode, open: &
             vs.sort_by(|a, b| b.1.total_cmp(&a.1));
             with.retain(|x| x.1 >= NOTABLE);
             with.sort_by(|a, b| b.1.total_cmp(&a.1));
-            Some(Suggestion {
+            Suggestion {
                 name: h.name.clone(),
                 dname: h.dname.clone(),
                 pos,
+                fits,
                 score: meta_edge + counter + synergy + comfort - OFF_ROLE * off_role as f64,
                 meta: meta_edge,
                 counter,
@@ -192,9 +196,14 @@ pub fn suggest(meta: &Meta, allies: &[i64], enemies: &[i64], mode: Mode, open: &
                 comfort,
                 vs,
                 with,
-            })
+            }
         })
-        .collect();
+        .collect()
+}
+
+/// The best six of `rate` among heroes that play an open position.
+pub fn suggest(meta: &Meta, allies: &[i64], enemies: &[i64], mode: Mode, open: &[u8]) -> Vec<Suggestion> {
+    let mut out: Vec<Suggestion> = rate(meta, allies, enemies, mode, open).into_iter().filter(|s| s.fits).collect();
     out.sort_by(|a, b| b.score.total_cmp(&a.score));
     // With several positions open, each gets its share of the list before the best of the rest fill it.
     let share = 6 / open.len().clamp(1, 6);
@@ -208,6 +217,19 @@ pub fn suggest(meta: &Meta, allies: &[i64], enemies: &[i64], mode: Mode, open: &
     top.extend(rest.into_iter().take(6 - top.len()));
     top.sort_by(|a, b| b.score.total_cmp(&a.score));
     top
+}
+
+/// Heroes in the order Dota's picker shows them when sorted by attribute: strength, agility, intelligence
+/// and universal groups, each by English name.
+pub fn picker_groups(meta: &Meta) -> Vec<Vec<&Hero>> {
+    ["str", "agi", "int", "all"]
+        .iter()
+        .map(|a| {
+            let mut group: Vec<&Hero> = meta.heroes.values().filter(|h| h.attr == *a).collect();
+            group.sort_by_cached_key(|h| h.dname.to_lowercase());
+            group
+        })
+        .collect()
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -493,6 +515,28 @@ mod tests {
         assert!(s.iter().any(|x| x.dname == "e"));
         assert!(s.windows(2).all(|w| w[0].score >= w[1].score));
         assert!(suggest(&m, &[], &[], Mode::Normal, &[1]).iter().all(|x| x.pos == Some(1)));
+    }
+
+    #[test]
+    fn rates_off_role_heroes_too() {
+        let m = meta();
+        let r = rate(&m, &[1], &[], Mode::Normal, &[5]);
+        assert_eq!(r.len(), 4);
+        let (b, c) = (r.iter().find(|x| x.dname == "b").unwrap(), r.iter().find(|x| x.dname == "c").unwrap());
+        assert!(b.fits && !c.fits && c.pos.is_none());
+        // c only plays 3, so it pays for one step past that.
+        assert!((c.score - (c.meta + c.synergy - OFF_ROLE)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn picker_groups_follow_dotas_order() {
+        let mut m = Meta::default();
+        for (id, name, attr) in [(1, "Earthshaker", "str"), (2, "Earth Spirit", "str"), (3, "Abaddon", "all"), (4, "Anti-Mage", "agi")] {
+            m.heroes.insert(id, Hero { attr: attr.into(), ..hero(id, name, &[]) });
+        }
+        let names: Vec<Vec<&str>> = picker_groups(&m).iter().map(|g| g.iter().map(|h| h.dname.as_str()).collect()).collect();
+        // As in the 7.42 picker: "Earth Spirit" comes before "Earthshaker".
+        assert_eq!(names, [vec!["Earth Spirit", "Earthshaker"], vec!["Anti-Mage"], vec![], vec!["Abaddon"]]);
     }
 
     #[test]

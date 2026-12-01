@@ -416,3 +416,25 @@ export function InvokerHud() {
     </main>
   );
 }
+
+/** Full screen over Dota's hero picker: each hero's rating on the top edge of its portrait, grey when it plays none of the open positions. */
+export function GridHud() {
+  const hud = usePanelHud();
+  const tiles = hud?.draft?.grid ?? [];
+  return (
+    <main className="relative h-screen w-screen">
+      {tiles.map(({ rect: [x, y, w], score, fits }) => (
+        <span
+          key={`${x} ${y}`}
+          style={{ left: `calc(50vw + ${(x + w / 2) * 100}vh)`, top: `${y * 100}vh` }}
+          className={`absolute -translate-x-1/2 -translate-y-1/2 rounded-sm border border-line bg-surface px-[3px] font-mono text-[11px] font-semibold leading-4 tabular-nums ${
+            !fits ? "text-faint" : score >= 0 ? "text-radiant" : "text-dire"
+          }`}
+        >
+          {score >= 0 ? "+" : "−"}
+          {Math.abs(score * 100).toFixed(1)}
+        </span>
+      ))}
+    </main>
+  );
+}

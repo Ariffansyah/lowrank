@@ -284,9 +284,16 @@ pub async fn sync(
         let tx = c.transaction()?;
         for h in heroes.as_object().context("heroes")?.values() {
             tx.execute(
-                "INSERT INTO heroes(id, name, dname, roles, img) VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(id) DO UPDATE SET name = ?2, dname = ?3, roles = ?4, img = ?5",
-                params![h["id"].as_i64(), h["name"].as_str(), h["localized_name"].as_str(), h["roles"].to_string(), h["img"].as_str()],
+                "INSERT INTO heroes(id, name, dname, roles, img, attr) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(id) DO UPDATE SET name = ?2, dname = ?3, roles = ?4, img = ?5, attr = ?6",
+                params![
+                    h["id"].as_i64(),
+                    h["name"].as_str(),
+                    h["localized_name"].as_str(),
+                    h["roles"].to_string(),
+                    h["img"].as_str(),
+                    h["primary_attr"].as_str().unwrap_or("")
+                ],
             )?;
         }
         for s in stats.as_array().context("heroStats")? {

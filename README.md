@@ -39,7 +39,8 @@ In the LowRank window, click **Install gamestate_integration_lowrank.cfg** and r
 
 ## HUD
 
-The HUD is three click-through panels; nothing on them takes clicks or keys:
+The HUD is three click-through panels, plus a fourth over Dota's hero picker while you pick. Nothing on them
+takes clicks or keys:
 
 - **Left** (12 px from the left, 80 from the top): mode, your position, clock, pull/stack/night strip, timers,
   pace, hero picks and lane tips.
@@ -48,6 +49,9 @@ The HUD is three click-through panels; nothing on them takes clicks or keys:
   to buy before the horn.
 - **Bottom centre** (210 px above the bottom edge, above the ability bar): all ten Invoker spells with their
   cooldowns, including swapped-out ones, when you play Invoker.
+- **Hero picker** (whole screen, only during hero selection until you pick): every hero's rating on the top
+  edge of its portrait, the same estimate the pick list uses. It's grey when the hero plays none of the open
+  positions.
 
 Positions are tuned for 1920x1200; move each panel and set the opacity under **HUD position and look**.
 Pick Normal or Turbo under **Game mode** when the game doesn't report it.
@@ -71,6 +75,13 @@ Each suggested hero shows its position and an estimated change in win chance, th
   over the newest ~500k All Pick and ~300k Turbo public games (OpenDota explorer, refreshed daily),
 - your own record on the hero (comfort pool),
 - minus 1 point per step away from the hero's usual position.
+
+The same rating appears over every hero in Dota's picker. LowRank works out which hero sits in which tile from
+the picker's default layout (sorted by **Attributes**: strength, agility, intelligence and universal groups, 6
+rows each, heroes in English name order), measured on a 1920x1080 screen (`grid` in `draft_layout.json`). It only
+draws the ratings once a screenshot shows portraits in exactly the cells that layout expects and blanks in the
+rest. Another sort, a custom hero grid or a non-English client is either not recognised (the HUD says "hero grid
+not recognised") or, for a client that sorts names differently, can put ratings on the wrong heroes.
 
 Small samples are shrunk toward zero, so a counter needs a real record behind it to move a hero up. The line under
 each hero names the enemies it beats or is weak against and the ally it pairs well with. In Turbo the enemy draft
@@ -132,8 +143,9 @@ A screenshot fixture is `fixtures/draft/<name>.png` plus `<name>.json` with the 
 ## Calibrating the draft reader
 
 The top-bar slot geometry in `src-tauri/data/draft_layout.json` was measured on a real 1920x1080
-strategy-time screen (`fixtures/draft/strategy_1080p.png`), and hero selection is assumed to use the same
-top bar. If heroes are misread, take a screenshot during hero selection, then:
+strategy-time screen (`fixtures/draft/strategy_1080p.png`). During hero selection the colour strip sits under
+the portraits instead of above them (`fixtures/draft/hero_grid_1080p.png`), so each slot is also tried up to 6 px
+higher at 1080p. If heroes are misread, take a screenshot during hero selection, then:
 
 ```sh
 cargo run --bin lowrank-sim -- crops screenshot.png --out crops

@@ -5,6 +5,8 @@ pub enum Spot {
     Top { right: bool, x: i32, y: i32 },
     /// Centred horizontally, `bottom` above the bottom edge.
     BottomCenter { bottom: i32 },
+    /// The whole monitor.
+    Full,
 }
 
 /// Shows a HUD panel. On Wayland compositors with layer-shell (KWin, Hyprland, Sway, niri) it becomes an
@@ -63,6 +65,11 @@ pub fn place_panel(w: &tauri::WebviewWindow, spot: Spot, layer: bool) {
                     gw.set_anchor(Edge::Right, false);
                     gw.set_layer_shell_margin(Edge::Bottom, bottom);
                 }
+                Spot::Full => {
+                    for edge in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] {
+                        gw.set_anchor(edge, true);
+                    }
+                }
             }
         }
         return;
@@ -77,6 +84,10 @@ pub fn place_panel(w: &tauri::WebviewWindow, spot: Spot, layer: bool) {
         }
         Spot::BottomCenter { bottom } => {
             (pos.x + (area.width - size.width) / 2.0, pos.y + area.height - size.height - bottom as f64)
+        }
+        Spot::Full => {
+            let _ = w.set_size(tauri::LogicalSize::new(area.width, area.height));
+            (pos.x, pos.y)
         }
     };
     let _ = w.set_position(tauri::LogicalPosition::new(x, y));

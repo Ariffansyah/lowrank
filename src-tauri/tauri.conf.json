@@ -53,6 +53,21 @@
         "visible": false
       },
       {
+        "label": "grid",
+        "title": "LowRank Hero Grid",
+        "width": 640,
+        "height": 360,
+        "transparent": true,
+        "decorations": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "resizable": false,
+        "shadow": false,
+        "focus": false,
+        "focusable": false,
+        "visible": false
+      },
+      {
         "label": "invoker",
         "title": "LowRank Invoker",
         "width": 320,

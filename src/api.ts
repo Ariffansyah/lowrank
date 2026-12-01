@@ -16,6 +16,8 @@ export interface Suggestion {
   name: string;
   dname: string;
   pos: number | null;
+  /** Plays one of the open positions. */
+  fits: boolean;
   /** Estimated change in win chance, the sum of meta, counter, synergy and comfort. */
   score: number;
   meta: number;
@@ -78,6 +80,13 @@ export interface DraftHero {
   pos: number | null;
 }
 
+export interface GridTile {
+  /** [x, y, w, h] in units of screen height, x from the centre. */
+  rect: [number, number, number, number];
+  score: number;
+  fits: boolean;
+}
+
 export interface DraftView {
   view: "counter" | "blind" | "lane";
   allies: DraftHero[];
@@ -85,6 +94,8 @@ export interface DraftView {
   /** Positions the picks are for. */
   open: number[];
   picks: Suggestion[];
+  /** A rating on every hero in Dota's picker, once it has been seen on screen. */
+  grid: GridTile[];
   lane: LaneTip[];
 }
 

@@ -31,6 +31,7 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     c.execute_batch(SCHEMA)?;
     // Added after the first release; fails harmlessly once the column exists.
     let _ = c.execute("ALTER TABLE items ADD COLUMN components TEXT NOT NULL DEFAULT '[]'", []);
+    let _ = c.execute("ALTER TABLE heroes ADD COLUMN attr TEXT NOT NULL DEFAULT ''", []);
     Ok(c)
 }
 
@@ -48,7 +49,7 @@ pub fn count(c: &Connection, table: &str) -> i64 {
 
 pub fn load_meta(c: &Connection) -> rusqlite::Result<Meta> {
     let mut m = Meta::default();
-    let mut q = c.prepare("SELECT id, name, dname, roles, pub_picks, pub_wins, turbo_picks, turbo_wins FROM heroes")?;
+    let mut q = c.prepare("SELECT id, name, dname, roles, pub_picks, pub_wins, turbo_picks, turbo_wins, attr FROM heroes")?;
     for h in q.query_map([], |r| {
         Ok(Hero {
             id: r.get(0)?,
@@ -59,6 +60,7 @@ pub fn load_meta(c: &Connection) -> rusqlite::Result<Meta> {
             pub_wins: r.get(5)?,
             turbo_picks: r.get(6)?,
             turbo_wins: r.get(7)?,
+            attr: r.get(8)?,
             positions: vec![],
         })
     })? {
